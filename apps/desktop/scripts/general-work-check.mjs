@@ -35,6 +35,7 @@ try {
   ctx.agent.engine({
     id: "unboxed", title: "Unboxed", author: "ai:unboxed", capabilities: ["code"],
     permissionModes: { default: "full-access", choices: [{ value: "full-access", label: "Full access" }, { value: "workspace", label: "Workspace" }] },
+    picks: () => [{ key: "model", title: "Model", choices: [{ value: "swift" }, { value: "deep" }] }, { key: "effort", title: "Effort", choices: [{ value: "low" }, { value: "high" }] }],
     available: async () => ({ ok: true }),
     async turn() { return { stop: "end" }; }
   });
@@ -151,7 +152,7 @@ try {
   // How the machine remembers Start: a file beside the settings file, not a settings section. Written
   // here as a previous session would have left it, then read back by the next session's window: the
   // backend reads the file from disk on every ask, and a fresh window asks again.
-  fs.writeFileSync(path.join(work, "code-link.json"), JSON.stringify({ mode: "run", engine: "unboxed", options: { droid: "on" }, permissionMode: "workspace", updatedAt: Date.now() }));
+  fs.writeFileSync(path.join(work, "code-link.json"), JSON.stringify({ mode: "run", engine: "unboxed", options: { model: "deep", effort: "high" }, permissionMode: "workspace", updatedAt: Date.now() }));
   win.webContents.reload();
   // Remembered: one click starts that way; ▾ holds the other ways and the full dialog.
   await wait(() => has('[data-testid="start-ways"]'));
@@ -161,6 +162,7 @@ try {
   await js(`[...document.querySelectorAll('.menu.is-floating .menu-row')].find((r) => r.textContent.includes('Full settings')).click(); true`);
   await wait(() => has('[data-testid="start-dialog"]'));
   assert("the dialog opens on the agent and permission the last start here used", await eventually(() => js(`document.querySelector('#stEngine').value === 'unboxed' && document.querySelector('#stPermission')?.value === 'workspace'`)));
+  assert("and on the model and effort it used", await eventually(() => js(`document.querySelector('#stPick-model')?.value === 'deep' && document.querySelector('#stPick-effort')?.value === 'high'`)));
   assert("the dialog says the choices came from the last start", await has('[data-testid="start-remembered"]'));
   fs.writeFileSync(path.join(work, "start-dialog-remembered.png"), (await win.webContents.capturePage()).toPNG());
   // A file a person has since edited, or an older Tomrade wrote, with nothing usable left: the dialog still opens on defaults.
