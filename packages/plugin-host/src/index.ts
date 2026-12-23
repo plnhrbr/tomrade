@@ -99,6 +99,7 @@ function recordingSurfaces() {
         bounds: () => ({ x: 0, y: 0, width: spec.width, height: spec.height }),
         workArea: () => area,
         setPosition: () => {},
+        focus: () => {},
         setState: (state: unknown) => void (entry.state = state),
         post: (message: unknown) => void entry.posted.push(message),
         close: () => shut(entry)

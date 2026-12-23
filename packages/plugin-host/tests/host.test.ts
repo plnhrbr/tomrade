@@ -76,6 +76,7 @@ it("opens a working window in the sandbox for a plugin whose manifest grants it,
         run: async () => {
           const win = await ctx.surfaces.open({ id: "demo.win", title: "Sessions", document: "panel.html", width: 900, height: 600, kind: "window", minWidth: 400 });
           await win.post({ frame: 1 });
+          await win.focus();
         }
       });
     }

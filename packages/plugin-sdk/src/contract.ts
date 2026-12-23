@@ -462,6 +462,8 @@ export interface SurfaceHandle {
   setPosition(x: number, y: number): Promise<void>;
   bounds(): Promise<{ x: number; y: number; width: number; height: number }>;
   workArea(): Promise<{ x: number; y: number; width: number; height: number }>;
+  /** SDK 0.2.34: shown in front with focus, restored if minimized. */
+  focus(): Promise<void>;
   close(): Promise<void>;
 }
 
