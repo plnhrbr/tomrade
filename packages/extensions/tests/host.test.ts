@@ -717,6 +717,7 @@ describe("the extension host", () => {
     fs.writeFileSync(path.join(dir, "face.html"), "<p>hi</p>");
     const specs: { id: string; title: string; kind?: string; minWidth?: number; minHeight?: number }[] = [];
     const posted: unknown[] = [];
+    const focused: string[] = [];
     class FakeSurfaces extends Service {
       static provide = "desktopSurfaces";
       constructor(ctx: Context) {
@@ -724,7 +725,7 @@ describe("the extension host", () => {
       }
       open(spec: { id: string; title: string; kind?: string }) {
         specs.push(spec);
-        return { id: spec.id, capabilities: { programmaticPosition: true, forwardedMouseMoves: true }, bounds: () => ({ x: 0, y: 0, width: 1, height: 1 }), workArea: () => ({ x: 0, y: 0, width: 1, height: 1 }), setPosition() {}, setState() {}, post: (m: unknown) => void posted.push(m), close() {} };
+        return { id: spec.id, capabilities: { programmaticPosition: true, forwardedMouseMoves: true }, bounds: () => ({ x: 0, y: 0, width: 1, height: 1 }), workArea: () => ({ x: 0, y: 0, width: 1, height: 1 }), setPosition() {}, setState() {}, post: (m: unknown) => void posted.push(m), focus: () => void focused.push(spec.id), close() {} };
       }
     }
     const w = await fresh({ plugins: [FakeSurfaces] });
@@ -741,6 +742,7 @@ describe("the extension host", () => {
     const win = await demo.surfaces.open({ id: "demo.sessions", title: "Code sessions", document: "face.html", width: 900, height: 600, kind: "window", minWidth: 480, minHeight: 320 });
     await win.post({ frame: 1 });
     await win.post({ frame: 2 });
+    await win.focus();
     await builtin.surfaces.open({ id: "pet.window", title: "Pet", document: "face.html", width: 300, height: 300, kind: "window" });
     expect(specs.map((spec) => [spec.id, spec.title, spec.kind, spec.minWidth, spec.minHeight])).toEqual([
       ["plain.face", "Face", undefined, undefined, undefined],
@@ -748,6 +750,7 @@ describe("the extension host", () => {
       ["pet.window", "Pet", "window", undefined, undefined]
     ]);
     expect(posted).toEqual([{ frame: 1 }, { frame: 2 }]);
+    expect(focused).toEqual(["demo.sessions"]);
     expect(windowTitle("Demo Tools", "Demo Tools")).toBe("Demo Tools");
   });
 
@@ -782,6 +785,7 @@ describe("the extension host", () => {
     expect(closes).toBe(1);
     await expect(handle.setState({ a: 2 })).rejects.toThrow(/demo\.face is closed/);
     await expect(handle.setPosition(0, 0)).rejects.toThrow(/closed/);
+    await expect(handle.focus()).rejects.toThrow(/closed/);
     await expect(handle.close()).resolves.toBeUndefined();
 
     const second = await p.surfaces.open({ id: "demo.face2", title: "Face", document: "face.html", width: 1, height: 1, onClose: () => void closes++ });

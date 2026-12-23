@@ -51,6 +51,7 @@ export const surfacesApi = ({ host, ns }: Facade): SurfacesApi => {
           setPosition: (x: number, y: number) => live(() => surface.setPosition(x, y)),
           bounds: () => live(() => surface.bounds()),
           workArea: () => live(() => surface.workArea()),
+          focus: () => live(() => surface.focus()),
           // Closing twice is harmless.
           close: () => host.call(() => (closed ? undefined : surface.close()))
         };
