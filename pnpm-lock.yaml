@@ -2235,6 +2235,9 @@ importers:
       '@tomradex/llm':
         specifier: workspace:*
         version: link:../llm
+      '@tomradex/roles':
+        specifier: workspace:*
+        version: link:../roles
       '@tomradex/settings':
         specifier: workspace:*
         version: link:../settings

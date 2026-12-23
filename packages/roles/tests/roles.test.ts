@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterAll, expect, it } from "vitest";
 import type { Context } from "cordis";
 import { Agent, type Engine } from "@tomradex/agent";
-import { IMPLEMENTER, REVIEWER, Roles, levelOf, modeWithin } from "@tomradex/roles";
+import { IMPLEMENTER, REVIEWER, Roles, levelOf, modeNoWider, modeWithin } from "@tomradex/roles";
 import { Settings } from "@tomradex/settings";
 import { Storage } from "@tomradex/storage";
 import { disposeFresh, fresh, settle } from "@tomradex/testkit";
@@ -138,4 +138,12 @@ it("writes the project's roles into its folder, where its other machines read th
   // nothing of a machine is in them
   expect(JSON.stringify(rows)).not.toContain(os.homedir());
   await t.ctx.fiber.dispose();
+});
+
+it("finds a mode no wider than another agent's: an unknown mode vouches for nothing but itself", () => {
+  expect(levelOf("ask")).toBe("ask");
+  expect(modeNoWider("ask", ["bypassPermissions", "acceptEdits", "default", "plan"])).toBe("default");
+  expect(modeNoWider("read-only", ["full-access", "workspace"])).toBeNull();
+  expect(modeNoWider("made-up", ["full-access", "read-only"])).toBeNull();
+  expect(modeNoWider("made-up", ["full-access", "made-up"])).toBe("made-up");
 });

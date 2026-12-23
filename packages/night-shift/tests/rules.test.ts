@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { MAX_RESUMES, MERGE_WAIT_MS, OVERTIME_MS, STALL_MS, START_GRACE_MS, advance, failTicket, outOfEngines, settingsFor, stepsBetween, takeOverLine, triedEngines, type NightShift, type SessionFacts, type ShiftSettings, type ShiftTicket, type TicketFacts } from "../src/rules.js";
+import { MAX_RESUMES, MERGE_WAIT_MS, OVERTIME_MS, STALL_MS, START_GRACE_MS, advance, escalation, failTicket, handUp, heldTo, letStand, outOfEngines, settingsFor, stepsBetween, takeOverLine, triedEngines, type NightShift, type SessionFacts, type ShiftSettings, type ShiftTicket, type TicketFacts } from "../src/rules.js";
+import { requeued } from "../src/edit.js";
 
 const T0 = 1_000_000;
 const ticket = (key: string, over: Partial<ShiftTicket> = {}): ShiftTicket => ({ itemId: key, key, title: key, state: "queued", why: null, threadId: null, branch: null, startedAt: null, nudgedAt: null, resumes: 0, limitedUntil: null, merge: "none", mergeAt: null, mergeWaits: 0, conflictRetried: false, ...over });
@@ -573,5 +574,174 @@ describe("when quota runs out", () => {
     expect(working.shift.tickets[0]!.said).toBe("tests green");
     expect(takeOverLine("Claude Code", "balance", "tests green")).toMatch(/Claude Code stopped.*no balance left[\s\S]*tests green[\s\S]*git log/);
     expect(takeOverLine("Codex", "limit", undefined)).toMatch(/usage limit/);
+  });
+});
+
+describe("a stuck ticket and the run's stronger agent", () => {
+  const strong = { escalate: { engine: "strong" } };
+  const own = (state: SessionFacts["state"], over: Partial<SessionFacts> = {}) => session(state, { id: "s1", engine: "weak", permissionMode: "ask", ...over });
+  const doing = (s: SessionFacts, over: Partial<TicketFacts> = {}) => ({ A: { status: "doing" as const, session: s, ...over } });
+  const later = T0 + START_GRACE_MS + 1;
+  const quiet = T0 + STALL_MS + 1;
+  const pass = (facts: Record<string, Partial<TicketFacts>>, over: { settings?: Partial<ShiftSettings>; ticket?: Partial<ShiftTicket>; run?: Partial<NightShift>; now?: number } = {}) =>
+    advance(shiftOf([started("A", { threadId: "th", said: "half done", ...over.ticket })], { ...strong, ...over.settings }, over.run), world(facts), over.now ?? later);
+  const handed = [{ from: "weak", to: "strong", cause: "stuck" as const, at: T0, why: { kind: "ended" as const }, said: "half done" }];
+
+  it("goes to the person as before unless the run names an agent", () => {
+    const { shift, actions } = pass(doing(own("ended")), { settings: { escalate: undefined } });
+    expect(actions).toEqual([]);
+    expect(shift.tickets[0]).toMatchObject({ state: "failed", why: { kind: "ended" } });
+    expect(shift.failStreak).toBe(1);
+  });
+
+  it("goes to that agent when it errors, ends, stops short or goes quiet, with why and the last note, and is no failure yet", () => {
+    const stops: [SessionFacts, string, number][] = [
+      [own("error", { summary: "stopped: crashed" }), "error", later],
+      [own("ended"), "ended", later],
+      [own("idle"), "stopped", later],
+      [own("idle", { headless: false }), "stalled", quiet],
+      [own("waiting", { headless: false }), "stopped", quiet]
+    ];
+    for (const [s, kind, now] of stops) {
+      const { shift, actions } = pass(doing(s), { now });
+      expect(actions).toEqual([{ kind: "switch", itemId: "A" }]);
+      expect(shift.tickets[0]).toMatchObject({ state: "limited", said: "half done", handing: { why: { kind }, session: "s1", engine: "weak", permissionMode: "ask" } });
+      expect(shift).toMatchObject({ failStreak: 0, status: "running" });
+    }
+  });
+
+  it("a terminal agent that ended its turn may be waiting on a build, so it gets the time a quiet one does", () => {
+    const { shift, actions } = pass(doing(own("waiting", { headless: false })));
+    expect(actions).toEqual([]);
+    expect(shift.tickets[0]).toMatchObject({ state: "running" });
+  });
+
+  it("happens once a ticket, also after the person puts it back in the queue", () => {
+    const { shift, actions } = pass(doing(own("ended", { id: "s2", engine: "strong", summary: "still red" })), { ticket: { switches: handed, said: undefined } });
+    expect(actions).toEqual([]);
+    expect(shift.tickets[0]).toMatchObject({ state: "failed", why: { kind: "ended" }, said: "still red", switches: [{ said: "half done", why: { kind: "ended" } }] });
+    expect(shift.failStreak).toBe(1);
+    expect(escalation(requeued(shift.tickets[0]!, later))).toMatchObject({ to: "strong" });
+  });
+
+  it("does not happen when the agent asked", () => {
+    for (const s of [own("waiting", { asks: true, summary: "Which?" }), own("waiting"), own("waiting", { headless: false, summary: "Which one do you want?" })]) {
+      const { shift, actions } = pass(doing(s), { now: quiet });
+      expect(actions).toEqual([]);
+      expect(shift.tickets[0]).toMatchObject({ state: "needs-you" });
+    }
+  });
+
+  it("does not happen on quota, whether the run switches or waits", () => {
+    const spent = own("error", { summary: "stopped: credit balance too low" });
+    expect(pass(doing(spent, { outOfBalance: true, stopped: "quota" })).shift.tickets[0]).toMatchObject({ state: "failed", why: { kind: "error" } });
+    expect(pass(doing(spent, { outOfBalance: true, stopped: "quota" }), { settings: { whenLimited: "switch" } }).shift.tickets[0]).toMatchObject({ limit: { cause: "balance" } });
+    const parked = pass(doing(own("idle"), { parkedUntil: later + 1000, stopped: "quota" }));
+    expect(parked.actions).toEqual([]);
+    expect(parked.shift.tickets[0]!.handing).toBeUndefined();
+    expect(pass(doing(own("error"), { stopped: "quota" })).actions).toEqual([]);
+  });
+
+  it("does not happen when a person stopped it, closed its terminal, or runs it in a session of their own", () => {
+    for (const world of [doing(own("idle"), { stopped: "person" }), doing(own("ended", { headless: false })), doing(own("ended", { id: undefined }))]) {
+      const { shift, actions } = pass(world);
+      expect(actions).toEqual([]);
+      expect(shift.tickets[0]!.handing).toBeUndefined();
+    }
+  });
+
+  it("does not happen where the agent is told to stop: a credentials stop, or a wait the run refused", () => {
+    expect(pass(doing(own("error", { blocked: true }))).actions).toEqual([]);
+    expect(pass(doing(own("idle")), { ticket: { waitRefused: { key: "B", reason: "cycle", text: "" } } }).shift.tickets[0]).toMatchObject({ why: { kind: "wait-refused" } });
+  });
+
+  it("the same agent takes over only with other options", () => {
+    expect(pass(doing(own("ended", { engine: "strong" }))).actions).toEqual([]);
+    expect(pass(doing(own("ended", { engine: "strong" })), { settings: { escalate: { engine: "strong", options: { model: "big" } } } }).actions).toEqual([{ kind: "switch", itemId: "A" }]);
+  });
+
+  it("gets no wider permission than the first agent had", () => {
+    const claude = ["auto", "bypassPermissions", "acceptEdits", "default", "plan"];
+    const from = (permissionMode: string | null, engine = "weak") => ({ engine, permissionMode });
+    expect(heldTo(from("workspace"), { engine: "strong", modes: claude })).toEqual({ permissionMode: "acceptEdits" });
+    expect(heldTo(from("ask"), { engine: "strong", modes: claude })).toEqual({ permissionMode: "default" });
+    expect(heldTo(from("read-only"), { engine: "strong", modes: claude })).toEqual({ permissionMode: "plan" });
+    expect(heldTo(from("read-only"), { engine: "strong", modes: ["full-access"] })).toBeNull();
+    // a mode nobody can vouch for, no mode at all, and an agent that cannot be held to one
+    expect(heldTo(from("made-up"), { engine: "strong", modes: claude })).toBeNull();
+    expect(heldTo(from(null), { engine: "strong", modes: claude })).toBeNull();
+    expect(heldTo(from("workspace"), { engine: "strong", modes: [] })).toBeNull();
+    expect(heldTo(from("full-access"), { engine: "strong", modes: [] })).toEqual({});
+    expect(heldTo(from("made-up", "strong"), { engine: "strong", modes: claude })).toEqual({ permissionMode: "made-up" });
+  });
+
+  it("runs on the options and permissions of the handoff, not the first agent's", () => {
+    const run = { ...shiftOf([]).settings, engine: "weak", options: { model: "small" }, permissionMode: "workspace" };
+    expect(settingsFor(run, { switches: [{ ...handed[0]!, options: { model: "big" }, permissionMode: "acceptEdits" }] })).toMatchObject({ engine: "strong", options: { model: "big" }, permissionMode: "acceptEdits" });
+  });
+
+  it("does not happen past the run's limits: the ticket stops where it stood and counts as the failure it was", () => {
+    for (const [run, now] of [[{ spentUsd: 6 }, later], [{ deadlineAt: later }, later], [{ failStreak: 3 }, later], [{ halt: "stopped" as const }, later]] as const) {
+      const { shift, actions } = pass(doing(own("ended")), { settings: { maxUsd: 5 }, run, now });
+      expect(actions).toEqual([]);
+      expect(shift.tickets[0]).toMatchObject({ state: "failed", why: { kind: "ended" } });
+      expect(shift.tickets[0]!.handing).toBeUndefined();
+      expect(shift.failStreak).toBe(("failStreak" in run ? run.failStreak : 0) + 1);
+    }
+  });
+
+  it("waits for a place among those at work, and holds one from the next ticket", () => {
+    const failed = started("A", { threadId: "th", state: "delivered" });
+    const waiting = handUp(shiftOf([failed], strong), { ...failed, merge: "refused", why: { kind: "checks-failed" } }, facts({ status: "verifying", session: own("idle") }), later);
+    const facts2 = { A: { status: "verifying" as const, session: own("idle") }, B: { status: "doing" as const, session: session("running") } };
+    const full = advance(shiftOf([waiting, started("B"), ticket("C")], { ...strong, concurrency: 1 }), world(facts2), later);
+    expect(full.actions).toEqual([]);
+    expect(full.shift.tickets[0]!.handing).toBeDefined();
+    const free = advance(shiftOf([waiting, started("B"), ticket("C")], { ...strong, concurrency: 1 }), world({ ...facts2, B: { status: "done" } }), later);
+    expect(free.actions).toEqual([{ kind: "switch", itemId: "A" }]);
+  });
+
+  it("failed checks and an unresolved conflict go there too, and come back as they were when it cannot take them", () => {
+    for (const [state, why] of [["delivered", { kind: "checks-failed" }], ["needs-you", { kind: "conflict-unresolved" }]] as const) {
+      const stopped = started("A", { state, merge: "refused", why });
+      const shift = shiftOf([stopped], strong);
+      const up = handUp(shift, stopped, facts({ status: "verifying", session: own("idle") }), later);
+      expect(up).toMatchObject({ state: "limited", merge: "none", handing: { state, why, merge: "refused" } });
+      expect(letStand({ ...shift, tickets: [up] }, "A").tickets[0]).toEqual(stopped);
+      expect(letStand({ ...shift, tickets: [up] }, "A").failStreak).toBe(why.kind === "conflict-unresolved" ? 1 : 0);
+    }
+  });
+
+  it("a handoff the app closed on is found again as it was saved, and dropped when the first agent delivered after all", () => {
+    const saved = pass(doing(own("ended"))).shift;
+    const again = advance(JSON.parse(JSON.stringify(saved)) as NightShift, world(doing(own("lost"))), later + 1000);
+    expect(again.actions).toEqual([{ kind: "switch", itemId: "A" }]);
+    expect(again.shift.tickets[0]).toEqual(saved.tickets[0]);
+    const delivered = advance(saved, world({ A: { status: "verifying", session: own("ended") } }), later + 1000);
+    expect(delivered.actions).toEqual([]);
+    expect(delivered.shift.tickets[0]).toMatchObject({ state: "delivered" });
+    expect(delivered.shift.tickets[0]!.handing).toBeUndefined();
+  });
+
+  it("the app closing on an agent is no reason to hand its ticket over: the run takes it up again", () => {
+    for (const switches of [undefined, handed]) {
+      const { shift, actions } = pass(doing(own("lost"), { interrupted: true, stopped: "person" }), { ticket: switches ? { switches } : {} });
+      expect(actions).toEqual([{ kind: "continue", itemId: "A" }]);
+      expect(shift.tickets[0]).toMatchObject({ state: "running" });
+    }
+  });
+
+  it("says the move once, nothing while it is on its way, and a failure to start", () => {
+    const before = shiftOf([started("A")], strong);
+    const up = pass(doing(own("ended"))).shift;
+    expect(stepsBetween(before, up, T0)).toEqual([]);
+    const moved = { ...before, tickets: [started("A", { switches: handed })] };
+    expect(stepsBetween(up, moved, T0)).toEqual([expect.objectContaining({ kind: "switched", why: { kind: "switched", from: "weak", to: "strong", cause: "stuck" } })]);
+    expect(stepsBetween(up, failTicket(moved, "A", { kind: "gate", text: "no" }), T0).map((s) => s.kind)).toEqual(["switched", "failed"]);
+  });
+
+  it("tells the second agent why the first one stopped, and its last note", () => {
+    expect(takeOverLine("Weak", "stuck", "half done", { kind: "error", text: "crashed" })).toMatch(/Weak stopped.*crashed.*same branch[\s\S]*half done[\s\S]*git log/);
+    expect(takeOverLine("Weak", "stuck", undefined, { kind: "checks-failed" })).toMatch(/checks on its pull request failed/);
   });
 });

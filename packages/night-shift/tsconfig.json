@@ -15,6 +15,7 @@
     { "path": "../change-review" },
     { "path": "../files" },
     { "path": "../llm" },
+    { "path": "../roles" },
     { "path": "../code-link" },
     { "path": "../contributions" },
     { "path": "../db" },

@@ -11,7 +11,7 @@ export type Ceiling = (typeof CEILINGS)[number];
  */
 const MODE_LEVEL: Record<string, Ceiling> = {
   plan: "read", "read-only": "read",
-  default: "ask", local: "ask",
+  default: "ask", ask: "ask", local: "ask",
   acceptEdits: "edits", workspace: "edits",
   auto: "full", bypassPermissions: "full", "full-access": "full"
 };
@@ -22,4 +22,14 @@ export const rankOf = (level: Ceiling): number => CEILINGS.indexOf(level);
 export function modeWithin(ceiling: Ceiling, modes: readonly string[]): string | null {
   const allowed = modes.filter((mode) => rankOf(levelOf(mode)) <= rankOf(ceiling));
   return allowed.sort((a, b) => rankOf(levelOf(b)) - rankOf(levelOf(a)))[0] ?? null;
+}
+
+/**
+ * The most one of an engine's modes may do that goes no further than another agent's `mode` did; null when none surely
+ * does. A mode the table does not know vouches for nothing but itself.
+ */
+export function modeNoWider(mode: string, modes: readonly string[]): string | null {
+  if (modes.includes(mode)) return mode;
+  const level = MODE_LEVEL[mode];
+  return level ? modeWithin(level, modes) : null;
 }

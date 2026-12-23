@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
 import type { Context } from "cordis";
 import { Agent, type Engine } from "@tomradex/agent";
 import { CodeLink, sessionContext } from "@tomradex/code-link";
@@ -15,7 +15,7 @@ import { Contributions } from "@tomradex/contributions";
 import GitHubAccount from "@tomradex/github";
 import { Herdr } from "@tomradex/herdr";
 import { Mcp } from "@tomradex/mcp";
-import { NightShifts } from "@tomradex/night-shift";
+import { NightShifts, type NightShift } from "@tomradex/night-shift";
 import { Repos } from "@tomradex/repos";
 import { Settings } from "@tomradex/settings";
 import { Storage } from "@tomradex/storage";
@@ -406,5 +406,176 @@ it("set to wait, a limit keeps the ticket on its agent though another could take
   expect(t.ctx.agent.store.thread(t.project.id, ticket.threadId!)).toMatchObject({ engine: "limited" });
   // the run's settings answered already, so its thread asks nobody
   expect(t.ctx.agent.store.pending(t.project.id, ticket.threadId!)).toBeNull();
+  await t.ctx.fiber.dispose();
+});
+
+const saved = (t: Awaited<ReturnType<typeof machine>>) => JSON.parse((t.ctx.db.for(t.project.id).prepare("SELECT doc_json FROM plugin_nightshift_shifts").get() as { doc_json: string }).doc_json) as NightShift;
+/** Passes over a clock that runs ahead a little each time, for the run's own passes too: a session is judged only a minute after it was set going. */
+const realNow = Date.now;
+let ahead = 0;
+afterEach(() => { ahead = 0; Date.now = realNow; });
+const passes = async (t: Awaited<ReturnType<typeof machine>>, check: () => boolean) => {
+  Date.now = () => realNow() + ahead;
+  const started = realNow();
+  do {
+    if (realNow() - started > 15_000) throw new Error("condition did not become true");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    ahead += 10_000;
+    await t.s.tick(Date.now());
+  } while (!check());
+};
+const finish = (t: Awaited<ReturnType<typeof machine>>) => passes(t, () => t.s.current(t.project.id) === null);
+const agentsOn = (t: Awaited<ReturnType<typeof machine>>, itemId: string) => t.ctx.codeLink.store.sessions(t.project.id, { itemId }).map((s) => s.agent);
+/** Works under the permission modes of a real agent, notes where it is, and stops short. */
+const stuckEngine = (id: string, seen: { mode?: string; text: string }[] = [], result: Awaited<ReturnType<Engine["turn"]>> = { stop: "end" }): Engine => ({
+  ...stoppingEngine(id, result),
+  permissionModes: { default: "full-access", choices: ["full-access", "workspace", "read-only"].map((value) => ({ value, label: value })) },
+  async turn(input, io) {
+    seen.push({ mode: input.permissionMode, text: input.input.kind === "text" ? input.input.text : "" });
+    if (input.cwd) work(input.cwd, `${input.ticket?.key}-${id}`);
+    await io.tools.execute("note_progress", { text: `${id} got half way` });
+    return result;
+  }
+});
+
+it("in background sessions: a stuck ticket goes to the stronger agent on the same branch, told why, and lands", { timeout: 60_000 }, async () => {
+  const seen: { mode?: string; text: string }[] = [];
+  const strong: Engine = { ...deliveringEngine(), id: "strong", title: "Strong", author: "ai:strong", permissionModes: { default: "bypassPermissions", choices: ["bypassPermissions", "acceptEdits", "plan"].map((value) => ({ value, label: value })) } };
+  const turn = strong.turn.bind(strong);
+  strong.turn = (input, io) => {
+    seen.push({ mode: input.permissionMode, text: input.input.kind === "text" ? input.input.text : "" });
+    return turn(input, io);
+  };
+  const t = await machine([stuckEngine("weak"), strong]);
+  const a = t.ticket("First");
+  t.s.start(t.project.id, { itemIds: [a.id], mode: "run", engine: "weak", permissionMode: "workspace", autoMerge: true, escalate: { engine: "strong" } });
+  await finish(t);
+  const shift = t.s.list(t.project.id, 1)[0]!;
+  expect(shift).toMatchObject({ counts: { done: 1 }, failStreak: 0 });
+  expect(shift.tickets[0]!.switches).toMatchObject([{ from: "weak", to: "strong", cause: "stuck", why: { kind: "stopped" }, said: "weak got half way", permissionMode: "acceptEdits" }]);
+  expect(shift.steps.map((s) => s.kind)).toEqual(["started", "switched", "delivered", "merged"]);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.mode).toBe("acceptEdits");
+  expect(seen[0]!.text).toContain("weak stopped on this ticket: it ended its turn without delivering");
+  expect(seen[0]!.text).toContain("weak got half way");
+  expect(agentsOn(t, a.id)).toEqual(["strong", "weak"]);
+  const log = git(["log", "--format=%s", "main"], t.checkout);
+  expect(log).toContain(`${a.key}-weak`);
+  expect(log).toContain(`${a.key}: work`);
+  await t.ctx.fiber.dispose();
+});
+
+it("in background sessions: when the stronger agent gets stuck too, the person gets the ticket with both notes", { timeout: 60_000 }, async () => {
+  const t = await machine([stuckEngine("weak", [], { stop: "error", error: "crashed" }), stuckEngine("strong")]);
+  const told: string[] = [];
+  t.ctx.on("nightShift/step", (_shift, notices) => void told.push(...notices.filter((n) => n.kind === "needs-you").map((n) => n.body)));
+  const a = t.ticket("First");
+  t.s.start(t.project.id, { itemIds: [a.id], mode: "run", engine: "weak", escalate: { engine: "strong" } });
+  await finish(t);
+  const ticket = t.s.list(t.project.id, 1)[0]!.tickets[0]!;
+  expect(ticket).toMatchObject({ state: "needs-you", why: { kind: "stopped" } });
+  expect(ticket.switches).toHaveLength(1);
+  expect(agentsOn(t, a.id)).toEqual(["strong", "weak"]);
+  expect(told).toHaveLength(1);
+  for (const note of [ticket.note!, told[0]!]) for (const part of ["crashed", "weak got half way", "strong got half way"]) expect(note).toContain(part);
+  await t.ctx.fiber.dispose();
+});
+
+const hangs: Engine = { ...stuckEngine("hangs"), turn: (_input, io) => new Promise((resolve) => io.signal.addEventListener("abort", () => resolve({ stop: "cancelled" }))) };
+
+it("in background sessions: an agent that ran out of time hands over, for no person stopped it", { timeout: 60_000 }, async () => {
+  const t = await machine([hangs, stuckEngine("strong")]);
+  (t.ctx.agent as unknown as { config: { codeMaxWallMs: number } }).config.codeMaxWallMs = 1_000;
+  const a = t.ticket("First");
+  t.s.start(t.project.id, { itemIds: [a.id], mode: "run", engine: "hangs", escalate: { engine: "strong" } });
+  await passes(t, () => agentsOn(t, a.id).length === 2 && !t.ctx.agent.activeRuns().length);
+  expect(agentsOn(t, a.id)).toEqual(["strong", "hangs"]);
+  await t.ctx.fiber.dispose();
+});
+
+it("in background sessions: an agent the person stopped, and one the stronger agent cannot be held to, stay with the person", { timeout: 60_000 }, async () => {
+  const t = await machine([hangs, stuckEngine("weak")]);
+  const stopped = t.ticket("First");
+  t.s.start(t.project.id, { itemIds: [stopped.id], mode: "run", engine: "hangs", escalate: { engine: "fake-code" } });
+  await t.s.tick();
+  await until(() => t.ctx.agent.activeRuns().length === 1);
+  t.ctx.agent.cancel(t.ctx.agent.activeRuns()[0]!.run.id);
+  await until(() => t.ctx.agent.activeRuns().length === 0);
+  await finish(t);
+  expect(agentsOn(t, stopped.id)).toEqual(["hangs"]);
+  const held = t.ticket("Second");
+  t.s.start(t.project.id, { itemIds: [held.id], mode: "run", engine: "weak", permissionMode: "workspace", escalate: { engine: "fake-code" } });
+  let after = 0;
+  const told = () => t.s.list(t.project.id, 1)[0]!.steps.filter((step) => step.kind === "needs-you");
+  await passes(t, () => told().length > 0 && ++after > 10);
+  expect(told()).toMatchObject([{ key: held.key, why: { kind: "stopped" } }]);
+  expect(agentsOn(t, held.id)).toEqual(["weak"]);
+  expect(t.s.list(t.project.id, 1)[0]!.tickets[0]!.switches).toBeUndefined();
+  await t.ctx.fiber.dispose();
+});
+
+it("in background sessions: closing the app before, after or during the handoff neither loses nor repeats it", { timeout: 60_000 }, async () => {
+  const seen: { mode?: string; text: string }[] = [];
+  const t = await machine([stuckEngine("weak"), stuckEngine("strong", seen)]);
+  const a = t.ticket("First");
+  const { codeLink, db } = t.ctx;
+  t.s.start(t.project.id, { itemIds: [a.id], mode: "run", engine: "weak", permissionMode: "workspace", escalate: { engine: "strong" } });
+  // Before: the pass that would hand it over dies, and a restart leaves the first session lost.
+  const stop = vi.spyOn(codeLink, "stopSession").mockRejectedValueOnce(new Error("the app closed"));
+  await passes(t, () => stop.mock.calls.length === 1);
+  const pending = saved(t);
+  expect(pending.tickets[0]!.handing).toMatchObject({ engine: "weak", permissionMode: "workspace" });
+  codeLink.sessions.reconcile(t.project.id);
+  expect(codeLink.store.sessions(t.project.id, { itemId: a.id })[0]!.state).toBe("lost");
+  await t.s.tick(Date.now() + 120_000);
+  await until(() => seen.length === 1);
+  expect(agentsOn(t, a.id)).toEqual(["strong", "weak"]);
+  expect(seen[0]!.mode).toBe("workspace");
+  // After: the handoff was made, and the run's row still says it was not.
+  db.for(t.project.id).prepare("UPDATE plugin_nightshift_shifts SET doc_json = ?, status = 'running'").run(JSON.stringify(pending));
+  await t.s.tick(Date.now() + 120_000);
+  expect(seen).toHaveLength(1);
+  expect(agentsOn(t, a.id)).toEqual(["strong", "weak"]);
+  expect(saved(t).tickets[0]!.switches).toMatchObject([{ from: "weak", to: "strong", cause: "stuck" }]);
+  await t.ctx.fiber.dispose();
+});
+
+it("in background sessions: a run the app closed on goes on with the stronger agent", { timeout: 60_000 }, async () => {
+  const seen: string[] = [];
+  const strong: Engine = { ...stuckEngine("strong"), turn: (input, io) => { seen.push(input.input.kind === "text" ? input.input.text : ""); return new Promise((resolve) => io.signal.addEventListener("abort", () => resolve({ stop: "cancelled" }))); } };
+  const t = await machine([stuckEngine("weak"), strong]);
+  const a = t.ticket("First");
+  t.s.start(t.project.id, { itemIds: [a.id], mode: "run", engine: "weak", escalate: { engine: "strong" } });
+  await passes(t, () => seen.length === 1);
+  t.ctx.agent.cancel(t.ctx.agent.activeRuns()[0]!.run.id);
+  await until(() => t.ctx.agent.activeRuns().length === 0);
+  // What a restart writes: the run interrupted, its session lost.
+  t.ctx.db.for(t.project.id).prepare("UPDATE plugin_agent_runs SET stop = 'interrupted', status = 'cancelled' WHERE engine = 'strong'").run();
+  t.ctx.codeLink.sessions.reconcile(t.project.id);
+  await passes(t, () => seen.length === 2);
+  expect(agentsOn(t, a.id)).toEqual(["strong", "weak"]);
+  expect(saved(t).tickets[0]).toMatchObject({ state: "running", resumes: 1, switches: [{ cause: "stuck" }] });
+  t.ctx.agent.cancel(t.ctx.agent.activeRuns()[0]!.run.id);
+  await t.ctx.fiber.dispose();
+});
+
+it("in background sessions: failed checks send a delivery to the stronger agent before the person", { timeout: 60_000 }, async () => {
+  const strong: Engine = {
+    ...deliveringEngine(), id: "strong", title: "Strong", author: "ai:strong",
+    async turn(input, io) {
+      work(input.cwd!, `${input.ticket!.key}-fix`);
+      await io.tools.execute("link_code", { scopeChecked: true });
+      return { stop: "end" };
+    }
+  };
+  const t = await machine([strong]);
+  const checks = vi.spyOn(t.ctx.codeLink, "prChecks").mockResolvedValueOnce("failed");
+  const a = t.ticket("First");
+  t.s.start(t.project.id, { itemIds: [a.id], mode: "run", engine: "fake-code", autoMerge: true, escalate: { engine: "strong" } });
+  await finish(t);
+  expect(checks.mock.calls.length).toBeGreaterThan(1);
+  const shift = t.s.list(t.project.id, 1)[0]!;
+  expect(shift.counts.done).toBe(1);
+  expect(shift.steps.map((s) => s.kind)).toEqual(["started", "delivered", "switched", "delivered", "merged"]);
   await t.ctx.fiber.dispose();
 });
