@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Context, Service } from "cordis";
 import { z } from "zod";
 import { languageName, languageTag, type DeliverySubmission, type Item, type LanguageTag } from "@tomradex/domain";
-import { looksOutOfBalance } from "@tomradex/agent";
+import { looksOutOfBalance, looksRateLimited } from "@tomradex/agent";
 import type {} from "@tomradex/alerts";
 import type {} from "@tomradex/code-link";
 import type {} from "@tomradex/contributions";
@@ -21,7 +21,7 @@ import { applyEdit, cannotRemove, cannotRetry, type ShiftEdit } from "./edit.js"
 import { DEFAULT_MAX_INSERTS, Triage, insertGate, insertedTicket, reportLine, triageSystem, triageUser, type NotInserted } from "./found.js";
 import { match, type MatchDevice } from "@tomradex/dispatch";
 import { PlanReply, placed, planCandidates, planSystem, planUser, readPlan, type Placer, type PlannerDevice, type ShiftPlan } from "./plan.js";
-import { MAX_STEPS, MERGE_WAITS, MERGE_WAIT_MS, advance, atGate, awaitsPerson, failTicket, isStuck, outOfEngines, settingsFor, retryLine, stepsBetween, takeOverLine, triedEngines, type Action, type NightShift, type NodeConfig, type ShiftMode, type SessionFacts, type ShiftFinding, type ShiftStep, type ShiftTicket, type TicketFacts, type TicketSettings, type TicketState, type Why } from "./rules.js";
+import { MAX_STEPS, MERGE_WAITS, MERGE_WAIT_MS, advance, atGate, awaitsPerson, escalation, failTicket, handUp, heldTo, isStuck, letStand, outOfEngines, settingsFor, retryLine, stepsBetween, takeOverLine, triedEngines, type Action, type EngineSwitch, type Handing, type NightShift, type NodeConfig, type ShiftMode, type SessionFacts, type ShiftFinding, type ShiftStep, type ShiftTicket, type TicketFacts, type TicketSettings, type TicketState, type Why } from "./rules.js";
 import { WorkRules, keptFrom, ruleConfig, ruleFor, type WorkRule } from "./work-rules.js";
 import { REFUSED_TO_AGENT, cannotWait, parked, waitLine, waitedLine, type WaitOn, type WaitRefused } from "./wait.js";
 import { NIGHT_SHIFT_WORDS } from "./words.js";
@@ -75,6 +75,8 @@ export const NightShiftInput = z.object({
   /** The run's own word on agent reviews of its deliveries, for as long as it goes; absent goes as the project's settings say. Only the person sets it. */
   autoReview: z.boolean().optional(),
   autoHandBack: z.boolean().optional(),
+  /** The agent a stuck ticket goes to once before the person is asked; absent, none does. */
+  escalate: z.object({ engine: z.string().min(1), options: z.record(z.string(), z.unknown()).optional() }).optional(),
   /** What the person set on single nodes, by ticket id. */
   nodes: z.record(z.string(), NodeConfigInput).default({})
 });
@@ -410,11 +412,25 @@ export class NightShifts extends Service {
       case "accept-risk": return w("acceptRisk");
       case "accepted-by-model": return w("acceptedByModel");
       case "found": return w("foundFrom", { key: why.fromKey, text: why.text });
-      case "switched": return w(why.cause === "balance" ? "switchedBalance" : "switchedLimit", { from: this.engineTitle(why.from), to: this.engineTitle(why.to) });
+      case "switched": return w(why.cause === "stuck" ? "switchedStuck" : why.cause === "balance" ? "switchedBalance" : "switchedLimit", { from: this.engineTitle(why.from), to: this.engineTitle(why.to) });
       case "no-engine": return w("noEngine", { engine: this.engineTitle(why.engine) });
       case "waits-on": return w("waitsOn", { key: why.key, text: why.text });
       case "wait-refused": return w("waitRefused", { key: why.key, text: why.text, reason: w(`waitRefused_${why.reason}`, { key: why.key }) });
     }
+  }
+
+  /** For a ticket that stopped although the stronger agent had it: what stopped the first one, and the last note of each. */
+  private bothNotes(t: ShiftTicket): string[] {
+    const first = escalation(t);
+    if (!first || (t.state !== "needs-you" && t.state !== "failed" && t.merge !== "refused")) return [];
+    const w = NIGHT_SHIFT_WORDS(this.locale());
+    const from = this.engineTitle(first.from);
+    const to = this.engineTitle(t.switches!.at(-1)!.to);
+    return [
+      w("escalatedFrom", { from, why: this.note(first.why ?? null) ?? "" }),
+      ...(first.said ? [w("escalatedSaid", { agent: from, text: first.said })] : []),
+      ...(t.said ? [w("escalatedSaid", { agent: to, text: t.said })] : [])
+    ];
   }
 
   private engineTitle(id: string): string {
@@ -427,7 +443,8 @@ export class NightShifts extends Service {
     const w = NIGHT_SHIFT_WORDS(this.locale());
     const moved = (t: ShiftTicket) => t.switches?.at(-1);
     const open = shift.status === "running" && !shift.halt;
-    const tickets = shift.tickets.map((t) => ({ ...t, canRetry: open && !this.cannotRetry(shift, t), note: this.note(t.why) ?? (t.limit?.noEngine ? w("noEngineWaits") : null) ?? this.note(moved(t) ? { kind: "switched", ...moved(t)! } : null) ?? (t.engineLost ? w("engineLost", { engine: t.engineLost }) : null) ?? (t.approval === "accepted" ? w("acceptedByModel") : null) }));
+    const noteOf = (t: ShiftTicket) => this.note(t.why) ?? (t.limit?.noEngine ? w("noEngineWaits") : null) ?? this.note(moved(t) ? { kind: "switched", ...moved(t)! } : null) ?? (t.engineLost ? w("engineLost", { engine: t.engineLost }) : null) ?? (t.approval === "accepted" ? w("acceptedByModel") : null);
+    const tickets = shift.tickets.map((t) => ({ ...t, canRetry: open && !this.cannotRetry(shift, t), note: [noteOf(t), ...this.bothNotes(t)].filter(Boolean).join(" · ") || null }));
     const steps = (shift.steps ?? []).map((step) => ({ ...step, note: this.note(step.why) }));
     return { ...shift, tickets, steps, found: shift.found ?? [], counts, awaitsYou: shift.tickets.filter((t) => awaitsPerson(t) || atGate(t)).length, costKnown: shift.tickets.every((t) => settingsFor(shift.settings, t).mode === "run") && unpriced === 0 };
   }
@@ -554,7 +571,7 @@ export class NightShifts extends Service {
     const shift: NightShift = {
       id: randomUUID(),
       projectId,
-      settings: { mode, ...(engine ? { engine } : {}), ...(options ? { options } : {}), ...(permissionMode ? { permissionMode } : {}), concurrency: parsed.concurrency, maxMinutes: parsed.maxMinutes, maxUsd: parsed.maxUsd, maxFailures: parsed.maxFailures, autoMerge: parsed.autoMerge, keepAwake: parsed.keepAwake, judge: parsed.judge, notify: parsed.notify, maxInserts: parsed.maxInserts, whenLimited: parsed.whenLimited, approver: parsed.approver, ...(parsed.autoReview !== undefined ? { autoReview: parsed.autoReview } : {}), ...(parsed.autoHandBack !== undefined ? { autoHandBack: parsed.autoHandBack } : {}) },
+      settings: { mode, ...(engine ? { engine } : {}), ...(options ? { options } : {}), ...(permissionMode ? { permissionMode } : {}), concurrency: parsed.concurrency, maxMinutes: parsed.maxMinutes, maxUsd: parsed.maxUsd, maxFailures: parsed.maxFailures, autoMerge: parsed.autoMerge, keepAwake: parsed.keepAwake, judge: parsed.judge, notify: parsed.notify, maxInserts: parsed.maxInserts, whenLimited: parsed.whenLimited, approver: parsed.approver, ...(parsed.autoReview !== undefined ? { autoReview: parsed.autoReview } : {}), ...(parsed.autoHandBack !== undefined ? { autoHandBack: parsed.autoHandBack } : {}), ...(parsed.escalate ? { escalate: parsed.escalate } : {}) },
       tickets,
       status: "running",
       halt: null,
@@ -752,6 +769,7 @@ export class NightShifts extends Service {
       w(mode === "terminal" ? "whereTerminal" : "whereRun"),
       w("configAgent", { agent: engine ? this.engineTitle(engine) : w("configAgentDefault") }),
       ...(permission ? [w("configPermission", { mode: permission })] : []),
+      ...(parsed.escalate ? [w("configEscalate", { agent: [this.engineTitle(parsed.escalate.engine), parsed.escalate.options?.model].filter(Boolean).join(" ") })] : []),
       w("configLimits", { at: parsed.concurrency, hours: Math.round((parsed.maxMinutes / 60) * 10) / 10 }),
       w(parsed.autoMerge ? "configMerge" : "configNoMerge"),
       ...(parsed.approver === "model" ? [w("configApprover")] : []),
@@ -927,8 +945,11 @@ export class NightShifts extends Service {
       const interrupted = !!ticket.threadId && !!this.home.agent.store.interruptedRun(projectId, ticket.threadId);
       // A limit past its time has lifted, whether or not its timer has said so yet.
       const session = this.sessionFacts(shift, ticket);
+      const outOfBalance = session?.state === "error" && looksOutOfBalance(session.summary);
+      const byPerson = !!ticket.threadId && this.home.agent.store.runs(projectId, ticket.threadId).at(-1)?.status === "cancelled";
+      const stopped = byPerson ? "person" : parked || outOfBalance || (session?.state === "error" && looksRateLimited(session.summary)) ? "quota" : null;
       const handover = item?.status === "verifying" && !this.home.codeLink.deliveredInGit(projectId, ticket.itemId) ? { submission: awaiting(item)?.id ?? null } : null;
-      return { status: item?.status ?? null, blockers, session, parkedUntil: parked && parked.until > now ? parked.until : null, interrupted, outOfBalance: session?.state === "error" && looksOutOfBalance(session.summary), ...(handover ? { handover } : {}) };
+      return { status: item?.status ?? null, blockers, session, parkedUntil: parked && parked.until > now ? parked.until : null, interrupted, outOfBalance, ...(stopped ? { stopped } : {}), ...(handover ? { handover } : {}) };
     };
     return (itemId) => {
       const known = cache.get(itemId);
@@ -943,7 +964,10 @@ export class NightShifts extends Service {
     if (ticket.startedAt === null) return null;
     const mine = this.home.codeLink.store.sessions(shift.projectId, { itemId: ticket.itemId }).filter((s) => s.startedAt >= shift.startedAt || s.threadId === ticket.threadId);
     const latest = mine.sort((a, b) => b.startedAt - a.startedAt)[0];
-    return latest ? { state: latest.state, engine: latest.agent, headless: latest.mode === "headless", blocked: !!latest.blocked, asks: !!latest.ask, summary: latest.summary, lastEventAt: latest.lastEventAt } : null;
+    if (!latest) return null;
+    const own = !!ticket.threadId && latest.threadId === ticket.threadId;
+    const permissionMode = (own ? this.home.agent.store.thread(shift.projectId, ticket.threadId!)?.permissionMode : null) ?? this.home.agent.engineOf(latest.agent)?.permissionModes?.default ?? null;
+    return { ...(own ? { id: latest.id } : {}), permissionMode, state: latest.state, engine: latest.agent, headless: latest.mode === "headless", blocked: !!latest.blocked, asks: !!latest.ask, summary: latest.summary, lastEventAt: latest.lastEventAt };
   }
 
   /** Every project's shift, one pass each; a change while one runs asks for another. */
@@ -1005,7 +1029,9 @@ export class NightShifts extends Service {
     const told = steps.filter((step) => step.kind !== "skipped" && (shift.settings.notify !== "stuck" || stops(step)));
     const notices = told.map((step) => {
       const word = w(`step_${step.kind}`);
-      const note = this.note(step.why);
+      // The ticket's own note carries both agents' where it went to a stronger one.
+      const ticket = isStuck(step.kind) ? view.tickets.find((t) => t.itemId === step.itemId) : undefined;
+      const note = ticket && escalation(ticket) ? ticket.note : this.note(step.why);
       return { key: `${shift.id}:${step.itemId}:${step.kind}:${step.at}`, title: `${step.key} ${step.title}`, body: note ? `${word}: ${note}` : word, itemId: step.itemId, kind: step.kind };
     });
     const stuck = steps.some(stops) ? { title: w("stuckTitle"), body: w("stuckBody", { attention: view.counts["needs-you"] + view.counts.failed + view.awaitsYou, done: view.counts.delivered + view.counts.done, total: shift.tickets.length }) } : null;
@@ -1085,34 +1111,65 @@ export class NightShifts extends Service {
     // Only a ticket with a conversation has anything to carry on from.
     const waited = ticket.waited && ticket.waited.at >= (ticket.retriedAt ?? 0) ? ticket.waited : null;
     const again = !ticket.threadId ? "" : waited ? `${waitedLine(waited.key)}\n\n` : ticket.retriedAt ? `${retryLine}\n\n` : "";
-    return this.launch(shift, ticket, action.kind === "start" ? { ...how, message: `${again}${reportLine(ticket.key)}\n${waitLine(ticket.key)}` } : how, engineLost ? { engineLost } : {});
+    const last = ticket.switches?.at(-1);
+    const handed = last?.cause === "stuck" ? `${this.takeOver(last)}\n\n` : "";
+    return this.launch(shift, ticket, action.kind === "start" ? { ...how, message: `${handed}${again}${reportLine(ticket.key)}\n${waitLine(ticket.key)}` } : how, engineLost ? { engineLost } : {});
+  }
+
+  private takeOver(move: EngineSwitch): string {
+    return takeOverLine(this.engineTitle(move.from), move.cause, move.said, move.why);
+  }
+
+  /** The stronger agent the run names and how it runs, held to what the first could do; null when it cannot take a ticket now. */
+  private async stronger(shift: NightShift, ticket: ShiftTicket, handing: Handing): Promise<Pick<EngineSwitch, "to" | "options" | "permissionMode"> | null> {
+    const { engine, options } = shift.settings.escalate!;
+    const ready = await this.home.agent.engineViews().then((views) => !!views.find((e) => e.id === engine)?.ok).catch(() => false);
+    if (!ready) return null;
+    // In a terminal every agent runs by the machine's own command: a run hands it no permissions to compare.
+    const modes = this.home.agent.engineOf(engine)?.permissionModes?.choices.map((choice) => choice.value) ?? [];
+    const held = settingsFor(shift.settings, ticket).mode === "terminal" ? {} : heldTo(handing, { engine, modes });
+    return held && { to: engine, ...(options ? { options } : {}), ...held };
   }
 
   /**
-   * The agent stopped on quota, so the next one takes the ticket where it stands: the same thread, branch and worktree,
-   * with a session of its own. A ticket no agent is left for stays as `outOfEngines` says.
+   * The agent stopped on quota, or got stuck and the run names a stronger one, so another takes the ticket where it
+   * stands: the same thread, branch and worktree, with a session of its own. A ticket no agent is left for stays as
+   * `outOfEngines` says, and a stuck one stays where it stopped.
    */
   private async switchEngine(shift: NightShift, ticket: ShiftTicket, now: number): Promise<NightShift> {
     const { projectId } = shift;
     const onThread = this.home.codeLink.store.sessions(projectId, { itemId: ticket.itemId }).filter((s) => s.threadId === ticket.threadId);
-    const from = onThread[0]?.agent ?? settingsFor(shift.settings, ticket).engine ?? "";
-    const cause = ticket.limit?.cause ?? "limit";
+    const { handing } = ticket;
+    const from = handing?.engine ?? onThread[0]?.agent ?? settingsFor(shift.settings, ticket).engine ?? "";
     const replace = (next: ShiftTicket): ShiftTicket[] => shift.tickets.map((t) => (t.itemId === ticket.itemId ? next : t));
     const capability = this.home.items.get(projectId, ticket.itemId)?.workType === "general" ? "general" : "code";
-    const to = await this.home.codeLink.nextEngine(triedEngines(ticket, from), { capability, terminal: settingsFor(shift.settings, ticket).mode === "terminal" }).catch(() => null);
+    const stronger = handing ? await this.stronger(shift, ticket, handing) : null;
+    if (handing && !stronger) return letStand(shift, ticket.itemId);
+    const to = stronger?.to ?? (await this.home.codeLink.nextEngine(triedEngines(ticket, from), { capability, terminal: settingsFor(shift.settings, ticket).mode === "terminal" }).catch(() => null));
     if (!to) {
       const next = outOfEngines(ticket, from);
       return { ...shift, tickets: replace(next), failStreak: shift.failStreak + (next.state === "needs-you" ? 1 : 0) };
     }
-    const { limit: _over, ...rest } = ticket;
-    const moved: ShiftTicket = { ...rest, state: "running", why: null, limitedUntil: null, nudgedAt: now, switches: [...(ticket.switches ?? []), { from, to, cause, at: now }] };
+    const { limit: _over, handing: _handing, ...rest } = ticket;
+    const move: EngineSwitch = { from, to, cause: handing ? "stuck" : (ticket.limit?.cause ?? "limit"), at: now, ...(ticket.said ? { said: ticket.said } : {}), ...(handing ? { why: handing.why } : {}), ...stronger };
+    // The stronger agent's notes are kept apart from the first one's.
+    if (handing) delete rest.said;
+    const moved: ShiftTicket = { ...rest, state: "running", why: null, limitedUntil: null, nudgedAt: now, switches: [...(ticket.switches ?? []), move] };
+    // The app closed after the handoff and before it was written down: that agent has the ticket already.
+    if (handing && onThread.findIndex((s) => s.id === handing.session) > 0) return { ...shift, tickets: replace(moved) };
     // Its thread must not go on by itself when the limit lifts, nor its old agent be told to.
     if (ticket.threadId) this.home.agent.unpark(projectId, ticket.threadId);
-    for (const session of onThread) await this.home.codeLink.stopSession(projectId, session.id);
+    for (const session of onThread) {
+      await this.home.codeLink.stopSession(projectId, session.id);
+      // One a restart cut off counts as open, and Start would go on in it under the first agent's name.
+      if (session.state === "lost") this.home.codeLink.store.patchSession(projectId, session.id, { state: "ended", endedAt: now });
+    }
+    // Back to Doing, so the next hand-over is a delivery of its own.
+    if (handing && this.home.items.get(projectId, ticket.itemId)?.status === "verifying") this.home.items.update(projectId, ticket.itemId, { status: "doing" }, "human");
     // Ahead of Start, which leaves a thread with an open question on its engine: nobody is there to answer it.
     if (ticket.threadId && this.home.agent.store.thread(projectId, ticket.threadId)) this.home.agent.setEngine(projectId, ticket.threadId, to);
     const { how } = await this.how(shift, moved);
-    return this.launch({ ...shift, tickets: replace(moved) }, moved, { ...how, message: `${takeOverLine(this.engineTitle(from), cause, ticket.said)}\n\n${reportLine(ticket.key)}` });
+    return this.launch({ ...shift, tickets: replace(moved) }, moved, { ...how, message: `${this.takeOver(move)}\n\n${reportLine(ticket.key)}${handing ? `\n${waitLine(ticket.key)}` : ""}` });
   }
 
   private async launch(shift: NightShift, ticket: ShiftTicket, opts: StartOptions, fields: Partial<ShiftTicket> = {}): Promise<NightShift> {
@@ -1213,7 +1270,7 @@ export class NightShifts extends Service {
     const refuse = (why: Why) => patch({ merge: "refused", mergeAt: null, why });
     try {
       const checks = await this.home.codeLink.prChecks(shift.projectId, ticket.itemId);
-      if (checks === "failed") return refuse({ kind: "checks-failed" });
+      if (checks === "failed") return patch(handUp(shift, { ...ticket, merge: "refused", mergeAt: null, why: { kind: "checks-failed" } }, this.factsOf(shift, now)(ticket.itemId), now));
       if (checks === "unknown") return refuse({ kind: "checks-unknown" });
       if (checks === "pending") return ticket.mergeWaits >= MERGE_WAITS ? refuse({ kind: "checks-timeout" }) : patch({ merge: "waiting", mergeAt: now + MERGE_WAIT_MS, mergeWaits: ticket.mergeWaits + 1 });
       const merged = await this.home.codeLink.merge(shift.projectId, ticket.itemId);
@@ -1228,7 +1285,10 @@ export class NightShifts extends Service {
   /** One trip back to its agent, in the place the shift runs; what depends on the ticket keeps waiting meanwhile. */
   private async resolveConflict(shift: NightShift, ticket: ShiftTicket, message: string, now: number): Promise<NightShift> {
     const patch = (fields: Partial<ShiftTicket>): ShiftTicket[] => shift.tickets.map((t) => (t.itemId === ticket.itemId ? { ...t, ...fields } : t));
-    const unresolved = (): NightShift => ({ ...shift, failStreak: shift.failStreak + 1, tickets: patch({ state: "needs-you", merge: "refused", mergeAt: null, conflictRetried: true, why: { kind: "conflict-unresolved" } }) });
+    const unresolved = (): NightShift => {
+      const left = handUp(shift, { ...ticket, state: "needs-you", merge: "refused", mergeAt: null, conflictRetried: true, why: { kind: "conflict-unresolved" } }, this.factsOf(shift, now)(ticket.itemId), now);
+      return { ...shift, failStreak: shift.failStreak + (left.handing ? 0 : 1), tickets: patch(left) };
+    };
     if (ticket.conflictRetried) return unresolved();
     // A shift past its limits spends nothing more on it.
     if (shift.halt) return { ...shift, tickets: patch({ merge: "refused", mergeAt: null, why: { kind: "merge-conflict", text: message } }) };
@@ -1277,6 +1337,7 @@ export class NightShifts extends Service {
           maxFailures: z.number().int().min(1).max(20).optional().describe("Failures in a row before no new ticket starts; 3 by default"),
           autoMerge: z.boolean().optional().describe("Only when the user said so: merge each delivery once its checks pass"),
           whenLimited: z.enum(["switch", "wait"]).optional().describe("When an agent runs out of quota: switch to the next available agent (the default), or wait for it to recover"),
+          escalateTo: z.object({ engine: z.string().min(1), model: z.string().min(1).optional() }).optional().describe("A stronger coding agent (engine id, and a model for it) that takes over a ticket whose agent got stuck, once, on the same branch and with no wider permissions, before the person is asked. Absent: none does"),
           approver: z.enum(["person", "model"]).optional().describe("Who accepts a delivery with no pull request. person (the default): the run waits for them. model: only when the user said so."),
           projectId: z.string().optional()
         }),
@@ -1293,6 +1354,7 @@ export class NightShifts extends Service {
             ...(args.maxFailures ? { maxFailures: args.maxFailures } : {}),
             ...(args.autoMerge ? { autoMerge: true } : {}),
             ...(args.whenLimited ? { whenLimited: args.whenLimited } : {}),
+            ...(args.escalateTo ? { escalate: { engine: args.escalateTo.engine, ...(args.escalateTo.model ? { options: { model: args.escalateTo.model } } : {}) } } : {}),
             ...(args.approver ? { approver: args.approver } : {})
           };
           const w = NIGHT_SHIFT_WORDS(this.locale());

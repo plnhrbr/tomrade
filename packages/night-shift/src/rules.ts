@@ -1,4 +1,5 @@
 import type { ItemStatus } from "@tomradex/domain";
+import { modeNoWider } from "@tomradex/roles/permission";
 import type { Judgement } from "./brief.js";
 import type { WaitRefused } from "./wait.js";
 
@@ -34,6 +35,13 @@ export interface ShiftSettings {
   autoReview?: boolean;
   /** While the run goes, review findings go to the ticket's agent by themselves, or wait; absent goes as the project's settings say. */
   autoHandBack?: boolean;
+  /** A stronger agent, or the same one with other options, that takes over a ticket whose agent got stuck, once. Absent: the ticket goes to the person. */
+  escalate?: Escalate;
+}
+
+export interface Escalate {
+  engine: string;
+  options?: Record<string, unknown>;
 }
 
 /**
@@ -48,12 +56,33 @@ export type WhenLimited = "switch" | "wait";
 /** What stopped an agent: a limit a clock lifts, or an account nothing is left in. */
 export type LimitCause = "limit" | "balance";
 
+/** Why a ticket changed agents: its agent's limit, or that it got stuck and the run names a stronger one. */
+export type SwitchCause = LimitCause | "stuck";
+
 /** One move of a ticket from one agent to another. */
 export interface EngineSwitch {
   from: string;
   to: string;
-  cause: LimitCause;
+  cause: SwitchCause;
   at: number;
+  /** The last note of `from`. */
+  said?: string;
+  /** Only when it was stuck: what stopped `from`, and how `to` runs. */
+  why?: Why;
+  options?: Record<string, unknown>;
+  permissionMode?: string;
+}
+
+/** A stuck ticket on its way to the stronger agent. Saved before anything is done, so a restart finds it. */
+export interface Handing {
+  /** Where the ticket stops if the handoff cannot be made. */
+  state: TicketState;
+  why: Why;
+  merge: ShiftTicket["merge"];
+  /** The session that got stuck: a newer one on the thread is the handoff, already made. */
+  session: string;
+  engine: string;
+  permissionMode: string | null;
 }
 
 /** Every step, or only what stops a ticket; the end is always told. */
@@ -78,7 +107,7 @@ export type Why =
   | { kind: "halted"; halt: Halt }
   | { kind: "asked" | "error" | "gate" | "merge-refused" | "merge-conflict" | "blocked"; text: string }
   | { kind: "found"; fromKey: string; text: string }
-  | { kind: "switched"; from: string; to: string; cause: LimitCause }
+  | { kind: "switched"; from: string; to: string; cause: SwitchCause }
   | { kind: "no-engine"; engine: string }
   | { kind: "wait-refused"; key: string; reason: WaitRefused; text: string }
   | { kind: "waits-on"; key: string; text: string }
@@ -119,6 +148,8 @@ export interface ShiftTicket {
   waitRefused?: { key: string; reason: WaitRefused; text: string };
   /** What stopped it, while it is limited. `noEngine`: no other agent could take it, so it waits this one out. */
   limit?: { cause: LimitCause; noEngine?: boolean };
+  /** While it is limited: it waits for the stronger agent, not for a clock. */
+  handing?: Handing;
   /** Oldest first; the last `to` is the agent it goes on with. */
   switches?: EngineSwitch[];
   /** Its agent's last word while it worked, for whoever takes over: a stop writes over the session's own. */
@@ -175,6 +206,10 @@ export interface NightShift {
 }
 
 export interface SessionFacts {
+  /** Absent on a session the run did not start. */
+  id?: string;
+  /** What its agent works under; null where the agent has no modes. */
+  permissionMode?: string | null;
   state: "running" | "waiting" | "idle" | "error" | "ended" | "lost";
   engine: string;
   headless: boolean;
@@ -193,6 +228,8 @@ export interface TicketFacts {
   interrupted: boolean;
   /** Its session stopped because the agent's account has nothing left. */
   outOfBalance: boolean;
+  /** Its last session did not stop by itself: a person stopped it, or its quota ran out. */
+  stopped?: "person" | "quota";
   /** In review with nothing in git to merge: the submission that awaits a verdict, null when none was made. Absent when git carries the delivery. */
   handover?: { submission: string | null };
 }
@@ -203,8 +240,8 @@ export type TicketSettings = Pick<ShiftSettings, "mode" | "engine" | "options" |
 
 /** How one ticket goes: its own config over the run's, and the agent it moved to over both. Options and permissions belong to an engine, so another engine does not inherit them. */
 export function settingsFor(settings: ShiftSettings, ticket: Pick<ShiftTicket, "config" | "switches">): TicketSettings {
-  const moved = ticket.switches?.at(-1)?.to;
-  const own: NodeConfig = moved ? { ...ticket.config, engine: moved, options: undefined, permissionMode: undefined } : (ticket.config ?? {});
+  const moved = ticket.switches?.at(-1);
+  const own: NodeConfig = moved ? { ...ticket.config, engine: moved.to, options: moved.options, permissionMode: moved.permissionMode } : (ticket.config ?? {});
   const mode = own.mode ?? settings.mode;
   const engine = own.engine ?? settings.engine;
   const sameEngine = engine === settings.engine;
@@ -223,10 +260,21 @@ export function outOfEngines(t: ShiftTicket, engine: string): ShiftTicket {
   return { ...t, limit: { cause: "limit", noEngine: true } };
 }
 
+const stuckLine = (why: Why | undefined): string => {
+  switch (why?.kind) {
+    case "error": return `its session failed${why.text ? ` (${why.text})` : ""}`;
+    case "ended": return "its session ended before it delivered";
+    case "stalled": return "it went quiet before it delivered";
+    case "checks-failed": return "it delivered, but the checks on its pull request failed. Read what they say, fix it, and hand the ticket over again";
+    case "conflict-unresolved": return "its branch conflicts with the default branch and it could not resolve that. Merge the default branch into this one, resolve every conflict, and hand the ticket over again";
+    default: return "it ended its turn without delivering";
+  }
+};
+
 /** What the agent taking over is told, in both modes: a terminal one has seen nothing of the ticket. */
-export const takeOverLine = (from: string, cause: LimitCause, said: string | undefined): string =>
+export const takeOverLine = (from: string, cause: SwitchCause, said: string | undefined, why?: Why): string =>
   [
-    `${from} stopped on this ticket: ${cause === "balance" ? "its account has no balance left" : "it hit a usage limit"}. You take over on the same branch, in the same worktree.`,
+    `${from} stopped on this ticket: ${cause === "stuck" ? stuckLine(why) : cause === "balance" ? "its account has no balance left" : "it hit a usage limit"}. You take over on the same branch, in the same worktree.`,
     said ? `Its last note: ${said}` : "",
     "Its commits and any uncommitted changes are here and are part of the work: read git log and git status first, keep them, and go on from where it stopped."
   ].filter(Boolean).join("\n");
@@ -247,10 +295,69 @@ export const OVERTIME_MS = 60 * 60_000;
 
 const WORKING = new Set<TicketState>(["running", "limited"]);
 
+/** The stops a stronger agent may get past. The rest are the person's to answer, a quota's, or not the agent's doing. */
+const STUCK = new Set<Why["kind"]>(["error", "ended", "stopped", "stalled", "conflict-unresolved", "checks-failed"]);
+
+/** The one time this ticket went to the run's stronger agent. */
+export const escalation = (t: Pick<ShiftTicket, "switches">): EngineSwitch | null => t.switches?.find((s) => s.cause === "stuck") ?? null;
+
+/**
+ * What becomes of a ticket whose agent came to a stop. It goes to the stronger agent the run names when it got stuck,
+ * once; any other stop stands as it is. The agent's last note is kept either way, for that agent or for the person.
+ */
+export function handUp(shift: NightShift, stopped: ShiftTicket, f: TicketFacts, now: number): ShiftTicket {
+  const { escalate } = shift.settings;
+  const { why } = stopped;
+  const s = f.session;
+  if (!escalate || !s) return stopped;
+  // An error writes over the session's own last word.
+  const said = (s.state === "error" ? null : s.summary) ?? stopped.said;
+  const noted = said ? { ...stopped, said } : stopped;
+  if (escalation(stopped)) return noted;
+  if (shift.halt || !s.id || !why || !STUCK.has(why.kind) || f.stopped || f.interrupted || f.outOfBalance) return stopped;
+  if (s.engine === escalate.engine && !escalate.options) return stopped;
+  // A background session waits only on a question.
+  if (s.asks || (s.headless && s.state === "waiting")) return stopped;
+  if (!s.headless) {
+    // A terminal agent does not leave by itself: someone closed it. One that had delivered may be closed.
+    if ((s.state === "ended" || s.state === "lost") && stopped.merge !== "refused") return stopped;
+    if (why.kind === "stopped") {
+      if (/[?？]\s*$/.test(s.summary ?? "")) return stopped;
+      // It may be waiting on a long build: it gets as long to speak up as one gone quiet, before its pane is closed.
+      if (now - Math.max(s.lastEventAt ?? 0, stopped.nudgedAt ?? 0) <= STALL_MS) return { ...stopped, state: "running", why: null };
+    }
+  }
+  return { ...noted, state: "limited", why: null, limitedUntil: null, merge: "none", mergeAt: null, mergeWaits: 0, handing: { state: stopped.state, why, merge: stopped.merge, session: s.id, engine: s.engine, permissionMode: s.permissionMode ?? null } };
+}
+
+/** The handoff was not made: the ticket stops where its own agent left it. */
+function stands(t: ShiftTicket): ShiftTicket {
+  const { handing, ...rest } = t;
+  return handing ? { ...rest, state: handing.state, why: handing.why, merge: handing.merge } : t;
+}
+
+export function letStand(shift: NightShift, itemId: string): NightShift {
+  const tickets = shift.tickets.map((t) => (t.itemId === itemId ? stands(t) : t));
+  return { ...shift, tickets, failStreak: shift.failStreak + (tickets.some((t) => t.itemId === itemId && isFailure(t)) ? 1 : 0) };
+}
+
+/** The permissions the stronger agent works under: never wider than those of the agent it takes over from. Null when none it has surely is. */
+export function heldTo(from: Pick<Handing, "engine" | "permissionMode">, to: { engine: string; modes: readonly string[] }): { permissionMode?: string } | null {
+  const { permissionMode: mode } = from;
+  if (from.engine === to.engine) return mode ? { permissionMode: mode } : {};
+  if (!mode) return to.modes.length ? null : {};
+  // An agent without modes cannot be held to anything, so it follows only one that had full access.
+  if (!to.modes.length) return modeNoWider(mode, ["full-access"]) ? {} : null;
+  const within = modeNoWider(mode, to.modes);
+  return within ? { permissionMode: within } : null;
+}
+
 function read(t: ShiftTicket, f: TicketFacts, now: number, switching: boolean): ShiftTicket {
   if (t.state === "skipped" || t.state === "done") return t;
   if (f.status === null || f.status === "cancelled") return { ...t, state: "skipped", why: null };
   if (f.status === "done") return { ...t, state: "done", why: null, limitedUntil: null };
+  // On its way to the stronger agent, what the first one left says nothing new, unless it delivered after all.
+  if (t.state === "limited" && t.handing && (f.status !== "verifying" || t.handing.merge === "refused")) return t;
   if (f.status === "verifying" && t.state === "needs-you" && t.merge === "refused") return t;
   if (f.status === "verifying") return { ...t, state: "delivered", why: t.state === "delivered" ? t.why : null, limitedUntil: null };
   if (t.state === "queued") return t;
@@ -269,6 +376,8 @@ function read(t: ShiftTicket, f: TicketFacts, now: number, switching: boolean): 
   // No clock lifts this, so it is no failure while another agent may take the ticket.
   if (s.state === "error" && f.outOfBalance && switching) return t.why?.kind === "no-engine" ? t : { ...t, state: "limited", limitedUntil: null, why: null, limit: { cause: "balance" } };
   if (s.state === "error") return { ...t, state: "failed", why: { kind: "error", text: s.summary ?? "" } };
+  // The app closed on it: the run takes it up again, so this is not its end.
+  if (s.state === "lost" && f.interrupted && t.state === "running") return t;
   if (s.state === "ended" || s.state === "lost") return { ...t, state: "failed", why: { kind: "ended" } };
   if (s.state === "waiting") return { ...t, state: "needs-you", why: s.asks ? { kind: "asked", text: s.summary ?? "" } : { kind: "stopped" } };
   // A background session rests idle once its run ended; a terminal one only went quiet.
@@ -283,8 +392,8 @@ function settle(t: ShiftTicket, f: TicketFacts, now: number, switching: boolean)
   if (t.conflictRetried && next.state === "failed") return { ...next, state: "needs-you", why: { kind: "conflict-unresolved" } };
   // It stopped as it was told to: what it said it waits on is the reason, not that it stopped.
   if (next.waitRefused && next.state === "needs-you" && next.why?.kind === "stopped") return { ...next, why: { kind: "wait-refused", ...next.waitRefused } };
-  if (next.state === "limited" || !next.limit) return next;
-  const { limit: _over, ...rest } = next;
+  if (next.state === "limited" || (!next.limit && !next.handing)) return next;
+  const { limit: _over, handing: _handing, ...rest } = next;
   return rest;
 }
 
@@ -303,7 +412,8 @@ export function advance(shift: NightShift, factsOf: (itemId: string) => TicketFa
   const switches = (t: ShiftTicket) => settingsFor(settings, t).whenLimited === "switch";
   let failStreak = shift.failStreak;
   let tickets = shift.tickets.map((t) => {
-    const next = settle(t, factsOf(t.itemId), now, switches(t));
+    const read = settle(t, factsOf(t.itemId), now, switches(t));
+    const next = WORKING.has(t.state) && !t.limit && !WORKING.has(read.state) ? handUp(shift, read, factsOf(t.itemId), now) : read;
     if (isFailure(next) && !isFailure(t)) failStreak += 1;
     else if ((next.state === "delivered" || next.state === "done") && t.state !== "delivered" && t.state !== "done") failStreak = 0;
     return next;
@@ -316,6 +426,7 @@ export function advance(shift: NightShift, factsOf: (itemId: string) => TicketFa
 
   const actions: Action[] = [];
   const merging = (t: ShiftTicket) => settingsFor(settings, t).autoMerge && halt !== "stopped";
+  let atWork = tickets.filter((t) => WORKING.has(t.state) && !t.handing).length;
   tickets = tickets.map((t) => {
     const f = factsOf(t.itemId);
     // Nothing to merge and no checks to read: a verdict lands it, the model's where the run says so, else the person's.
@@ -332,6 +443,19 @@ export function advance(shift: NightShift, factsOf: (itemId: string) => TicketFa
     if (t.state === "delivered" && !settingsFor(settings, t).autoMerge) return t.why?.kind === "review-gate" ? t : { ...t, why: { kind: "review-gate" as const } };
     if (t.state === "delivered" && merging(t) && (t.merge === "none" || t.merge === "waiting") && (t.mergeAt ?? 0) <= now && f.session?.state !== "running") {
       actions.push({ kind: "merge", itemId: t.itemId });
+      return t;
+    }
+    if (t.state === "limited" && t.handing) {
+      // A run past its limits brings in no other agent.
+      if (halt) {
+        const stood = stands(t);
+        if (isFailure(stood)) failStreak += 1;
+        return stood;
+      }
+      if (atWork < settings.concurrency) {
+        atWork += 1;
+        actions.push({ kind: "switch", itemId: t.itemId });
+      }
       return t;
     }
     if (t.state === "limited" && t.limit && !t.limit.noEngine && switches(t)) {
@@ -439,7 +563,12 @@ export function stepsBetween(before: NightShift, after: NightShift, at: number):
     const prior = was.get(t.itemId);
     const step = (kind: StepKind): ShiftStep => ({ at, kind, itemId: t.itemId, key: t.key, title: t.title, why: t.why });
     const moved = t.switches?.at(-1);
-    if (moved && t.switches!.length > (prior?.switches?.length ?? 0)) return [{ ...step("switched"), why: { kind: "switched", from: moved.from, to: moved.to, cause: moved.cause } }];
+    // Not yet with the stronger agent, nor with the person.
+    if (t.state === "limited" && t.handing) return [];
+    if (moved && t.switches!.length > (prior?.switches?.length ?? 0)) {
+      const switched: ShiftStep = { ...step("switched"), why: { kind: "switched", from: moved.from, to: moved.to, cause: moved.cause } };
+      return t.state === "failed" ? [switched, step("failed")] : [switched];
+    }
     if (t.merge === "refused" && prior?.merge !== "refused") return [step("refused")];
     if (awaitsPerson(t) && !(prior && awaitsPerson(prior))) return [step("awaits-you")];
     if (atGate(t) && !(prior && atGate(prior))) return [step("gate")];
