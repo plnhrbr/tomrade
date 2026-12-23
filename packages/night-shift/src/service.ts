@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Context, Service } from "cordis";
 import { z } from "zod";
 import { languageName, languageTag, type DeliverySubmission, type Item, type LanguageTag } from "@tomradex/domain";
-import { looksOutOfBalance, looksRateLimited } from "@tomradex/agent";
+import { TIMED_OUT, looksOutOfBalance, looksRateLimited } from "@tomradex/agent";
 import type {} from "@tomradex/alerts";
 import type {} from "@tomradex/code-link";
 import type {} from "@tomradex/contributions";
@@ -946,7 +946,9 @@ export class NightShifts extends Service {
       // A limit past its time has lifted, whether or not its timer has said so yet.
       const session = this.sessionFacts(shift, ticket);
       const outOfBalance = session?.state === "error" && looksOutOfBalance(session.summary);
-      const byPerson = !!ticket.threadId && this.home.agent.store.runs(projectId, ticket.threadId).at(-1)?.status === "cancelled";
+      const last = ticket.threadId ? this.home.agent.store.runs(projectId, ticket.threadId).at(-1) : undefined;
+      // One out of time is cancelled too, by nobody.
+      const byPerson = last?.status === "cancelled" && last.stop !== TIMED_OUT;
       const stopped = byPerson ? "person" : parked || outOfBalance || (session?.state === "error" && looksRateLimited(session.summary)) ? "quota" : null;
       const handover = item?.status === "verifying" && !this.home.codeLink.deliveredInGit(projectId, ticket.itemId) ? { submission: awaiting(item)?.id ?? null } : null;
       return { status: item?.status ?? null, blockers, session, parkedUntil: parked && parked.until > now ? parked.until : null, interrupted, outOfBalance, ...(stopped ? { stopped } : {}), ...(handover ? { handover } : {}) };

@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
 import type { Context } from "cordis";
 import { Agent, type Engine } from "@tomradex/agent";
 import { CodeLink, sessionContext } from "@tomradex/code-link";
@@ -410,13 +410,19 @@ it("set to wait, a limit keeps the ticket on its agent though another could take
 });
 
 const saved = (t: Awaited<ReturnType<typeof machine>>) => JSON.parse((t.ctx.db.for(t.project.id).prepare("SELECT doc_json FROM plugin_nightshift_shifts").get() as { doc_json: string }).doc_json) as NightShift;
-/** Passes over a clock that runs ahead a little each time: a session is judged only a minute after it was set going. */
-const passes = (t: Awaited<ReturnType<typeof machine>>, check: () => boolean) => {
-  let ahead = 0;
-  return until(async () => {
-    await t.s.tick(Date.now() + (ahead += 10_000));
-    return check();
-  });
+/** Passes over a clock that runs ahead a little each time, for the run's own passes too: a session is judged only a minute after it was set going. */
+const realNow = Date.now;
+let ahead = 0;
+afterEach(() => { ahead = 0; Date.now = realNow; });
+const passes = async (t: Awaited<ReturnType<typeof machine>>, check: () => boolean) => {
+  Date.now = () => realNow() + ahead;
+  const started = realNow();
+  do {
+    if (realNow() - started > 15_000) throw new Error("condition did not become true");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    ahead += 10_000;
+    await t.s.tick(Date.now());
+  } while (!check());
 };
 const finish = (t: Awaited<ReturnType<typeof machine>>) => passes(t, () => t.s.current(t.project.id) === null);
 const agentsOn = (t: Awaited<ReturnType<typeof machine>>, itemId: string) => t.ctx.codeLink.store.sessions(t.project.id, { itemId }).map((s) => s.agent);
@@ -475,8 +481,19 @@ it("in background sessions: when the stronger agent gets stuck too, the person g
   await t.ctx.fiber.dispose();
 });
 
+const hangs: Engine = { ...stuckEngine("hangs"), turn: (_input, io) => new Promise((resolve) => io.signal.addEventListener("abort", () => resolve({ stop: "cancelled" }))) };
+
+it("in background sessions: an agent that ran out of time hands over, for no person stopped it", { timeout: 60_000 }, async () => {
+  const t = await machine([hangs, stuckEngine("strong")]);
+  (t.ctx.agent as unknown as { config: { codeMaxWallMs: number } }).config.codeMaxWallMs = 1_000;
+  const a = t.ticket("First");
+  t.s.start(t.project.id, { itemIds: [a.id], mode: "run", engine: "hangs", escalate: { engine: "strong" } });
+  await passes(t, () => agentsOn(t, a.id).length === 2 && !t.ctx.agent.activeRuns().length);
+  expect(agentsOn(t, a.id)).toEqual(["strong", "hangs"]);
+  await t.ctx.fiber.dispose();
+});
+
 it("in background sessions: an agent the person stopped, and one the stronger agent cannot be held to, stay with the person", { timeout: 60_000 }, async () => {
-  const hangs: Engine = { ...stuckEngine("hangs"), turn: (_input, io) => new Promise((resolve) => io.signal.addEventListener("abort", () => resolve({ stop: "cancelled" }))) };
   const t = await machine([hangs, stuckEngine("weak")]);
   const stopped = t.ticket("First");
   t.s.start(t.project.id, { itemIds: [stopped.id], mode: "run", engine: "hangs", escalate: { engine: "fake-code" } });
@@ -488,7 +505,10 @@ it("in background sessions: an agent the person stopped, and one the stronger ag
   expect(agentsOn(t, stopped.id)).toEqual(["hangs"]);
   const held = t.ticket("Second");
   t.s.start(t.project.id, { itemIds: [held.id], mode: "run", engine: "weak", permissionMode: "workspace", escalate: { engine: "fake-code" } });
-  await passes(t, () => !!t.s.list(t.project.id, 1)[0]!.steps.some((step) => step.kind === "needs-you" && step.key === held.key && step.why?.kind === "stopped"));
+  let after = 0;
+  const told = () => t.s.list(t.project.id, 1)[0]!.steps.filter((step) => step.kind === "needs-you");
+  await passes(t, () => told().length > 0 && ++after > 10);
+  expect(told()).toMatchObject([{ key: held.key, why: { kind: "stopped" } }]);
   expect(agentsOn(t, held.id)).toEqual(["weak"]);
   expect(t.s.list(t.project.id, 1)[0]!.tickets[0]!.switches).toBeUndefined();
   await t.ctx.fiber.dispose();
