@@ -112,6 +112,8 @@ probe.unref();
 
 // The node's own directory goes first on PATH, so fakes spawned as plain `node` use it too.
 const env = { ...process.env, PATH: [path.dirname(node.bin), process.env.PATH].filter(Boolean).join(path.delimiter) };
+// A session Tomrade started carries its own token; tests expect none, and a failing one would print it.
+delete env.TOMRADE_MCP_TOKEN;
 
 /** Runs vitest with these arguments; with `look`, `found` says whether it had a test file to run (its output is piped to tell). */
 function vitest(argv, look = false) {
