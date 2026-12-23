@@ -21,7 +21,7 @@ import { Repos, normalizeRemote } from "@tomradex/repos";
 import GitHubAccount from "@tomradex/github";
 import { Settings } from "@tomradex/settings";
 import { Storage } from "@tomradex/storage";
-import { disposeFresh, FakeHerdr, fakeProgram, fresh, settle, herdrUnsupported } from "@tomradex/testkit";
+import { disposeFresh, FakeHerdr, fakeProgram, fresh, settle, herdrUnsupported, spawnBudget } from "@tomradex/testkit";
 import { Herdr, herdrInstall } from "@tomradex/herdr";
 import { Tools, defineTool } from "@tomradex/tools";
 import { z } from "zod";
@@ -2140,7 +2140,8 @@ describe("starting a ticket", () => {
     expect(session()).toMatchObject({ state: "running", externalId: "pi-abc", mode: "terminal" });
     // The sidebar's title follows what was asked, then what pi calls the conversation.
     await on.agent_start!({ prompt: "先跑测试" });
-    await vi.waitFor(() => expect(session().title).toBe("先跑测试"));
+    // Pi does not wait for this report, and Tomrade snapshots the worktree with git before it records the prompt.
+    await vi.waitFor(() => expect(session().title).toBe("先跑测试"), { timeout: 10_000 });
     await on.session_start!({ type: "session_start", reason: "resume" }, { sessionManager: { getSessionId: () => "pi-abc", getSessionName: () => "Pi 的标题" } });
     await vi.waitFor(() => expect(session().title).toBe("Pi 的标题"));
     expect(await on.tool_call!({ toolName: "bash", input: { command: "flutter create ." } })).toBeUndefined();
@@ -2155,7 +2156,7 @@ describe("starting a ticket", () => {
     // Continuing resumes the pi session it heard about.
     const again = await codeLink.start(project.id, item.id, { mode: "terminal", engine: "pi" });
     expect(again.ok ? again.command : "").toContain("--session-id pi-abc");
-  });
+  }, spawnBudget(30_000));
 
   it("starts WorkBuddy in a terminal with Claude's flags, and refuses an agent that runs only inside Tomrade", async () => {
     const world = await machine(codeRepo());
