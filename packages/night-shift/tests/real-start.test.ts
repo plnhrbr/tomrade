@@ -291,6 +291,27 @@ it.skipIf(herdrUnsupported)("in terminal panes: each ticket gets a pane, and a u
   await t.ctx.fiber.dispose();
 });
 
+it("in background sessions: a refused start stays failed and gives its slot to the next ticket", { timeout: 60_000 }, async () => {
+  const t = await machine();
+  const refused = t.ticket("Refused");
+  const next = t.ticket("Next");
+  t.ctx.on("agent/before-send", (thread) => (thread.itemId === refused.id ? "running on another machine" : undefined));
+  t.s.start(t.project.id, { itemIds: [refused.id, next.id], mode: "run", engine: "fake-code", concurrency: 1, autoMerge: true });
+  const seen: string[] = [];
+  await until(async () => {
+    // The clock stays put: nothing but the refusal itself may free the slot.
+    await t.s.tick();
+    const shift = t.s.list(t.project.id, 1)[0]!;
+    const { state } = shift.tickets.find((x) => x.itemId === refused.id)!;
+    if (seen.at(-1) !== state) seen.push(state);
+    return shift.tickets.find((x) => x.itemId === next.id)!.state !== "queued";
+  });
+  expect(seen.at(-1)).toBe("failed");
+  expect(seen.slice(seen.indexOf("failed"))).toEqual(["failed"]);
+  expect(t.s.list(t.project.id, 1)[0]!.tickets.find((x) => x.itemId === refused.id)!.note).toContain("running on another machine");
+  await t.ctx.fiber.dispose();
+});
+
 it("in background sessions: an empty account hands the ticket to the next agent, on the same branch and with its commits", { timeout: 60_000 }, async () => {
   const t = await machine([stoppingEngine("broke", { stop: "error", error: "Credit balance is too low" })]);
   const a = t.ticket("First");

@@ -1581,6 +1581,29 @@ describe("starting a ticket", () => {
     await untilRunsSettle(agent);
   });
 
+  it.each(["coding", "general"] as const)("leaves no %s session running when the send is refused, new or continued, and a later Start goes on in it", async (workType) => {
+    const { codeLink, ctx, agent, items, board, project, repo, checkout } = await machine(codeRepo());
+    await ctx.repos.setCheckout(repo!.remote, checkout!);
+    const item = items.create({ projectId: project.id, boardId: board.id, title: "Refused at the send", workType, status: "todo", by: "human" });
+    const refuse = () => ctx.on("agent/before-send", () => "running on another machine");
+    const start = () => codeLink.start(project.id, item.id, { mode: "run" });
+    const refused = [{ state: "error", summary: "stopped: running on another machine" }];
+
+    let allow = refuse();
+    await expect(start()).rejects.toThrow("running on another machine");
+    expect(codeLink.sessionsOf(project.id, item.id)).toMatchObject(refused);
+
+    allow();
+    expect(await start()).toMatchObject({ ok: true, launched: true });
+    await untilRunsSettle(agent);
+    expect(codeLink.sessionsOf(project.id, item.id)).toMatchObject([{ state: "idle" }]);
+
+    allow = refuse();
+    await expect(start()).rejects.toThrow("running on another machine");
+    expect(codeLink.sessionsOf(project.id, item.id)).toMatchObject(refused);
+    allow();
+  });
+
   it("says why a continued conversation has no folder: a workstream with no repository, one whose repository is gone, no workstream at all", async () => {
     const { codeLink, ctx, agent, boards, project, repo, checkout, ticket } = await machine(codeRepo());
     await ctx.repos.setCheckout(repo!.remote, checkout!);

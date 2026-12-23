@@ -162,6 +162,9 @@ const blockedGate = (item: Item, blockers: Item[]): StartResult => ({
 /** What an agent resuming its own session in the background is told first. */
 const RESUME_PROMPT = "Tomrade: this conversation was taken up again from its look back. Carry on with what was asked last; if nothing is pending, say in one line where it stands and wait for the person.\n";
 
+/** The session row a start works on, once it has one. */
+interface OpenedSession { id: string | null }
+
 export class Starter {
   constructor(private readonly host: StartHost) {}
 
@@ -180,13 +183,27 @@ export class Starter {
   }
 
   async start(projectId: string, itemId: string, opts: StartOptions): Promise<StartResult> {
+    const opened: OpenedSession = { id: null };
+    // Refused with its session row already made, no agent is on it: left "running", it would hold the ticket and an auto run's slot.
+    const refused = (why: string) => { if (opened.id) this.host.sessions.touch(projectId, opened.id, { state: "error", activity: null, summary: `stopped: ${why.slice(0, 200)}` }); };
+    try {
+      const result = await this.attempt(projectId, itemId, opts, opened);
+      if (!result.ok) refused(result.message);
+      return result;
+    } catch (err) {
+      refused(errorMessage(err));
+      throw err;
+    }
+  }
+
+  private async attempt(projectId: string, itemId: string, opts: StartOptions, opened: OpenedSession): Promise<StartResult> {
     const { ctx, store } = this.host;
     const found = ctx.items.get(projectId, itemId);
     if (!found) throw new Error(`unknown item ${itemId}`);
     let item: Item = found;
     if (!OPEN.has(item.status)) throw new Error(`Reopen ${item.key} before starting another delivery`);
     if (item.humanLocked) return { ok: false, gate: "locked", message: `${item.key} is human-locked — unlock it before starting work on it` };
-    if (item.workType === "general") return this.startGeneral(projectId, item, opts);
+    if (item.workType === "general") return this.startGeneral(projectId, item, opts, opened);
 
     const board = ctx.boards.get(projectId, item.boardId);
     const onBoard = board ? { board: { id: board.id, name: board.name } } : {};
@@ -399,6 +416,7 @@ export class Starter {
         ...(opts.autoMerge ? { autoMerge: true } : {}),
         ...(role && opts.role === role.id ? { role: role.id } : {})
       });
+    opened.id = session.id;
     if (mode === "terminal") agent.hold(projectId, thread.id);
     if (continued && (session.blocked || session.state === "error")) store.patchSession(projectId, session.id, { blocked: null, state: "idle", activity: null });
     // A continued session answers to whoever asked last, and merges by itself only if asked to this time.
@@ -762,7 +780,7 @@ export class Starter {
    * headless in the panel, or in the user's own terminal over MCP exactly like
    * a coding session, so the ticket follows it the same way.
    */
-  private async startGeneral(projectId: string, item: Item, opts: StartOptions): Promise<StartResult> {
+  private async startGeneral(projectId: string, item: Item, opts: StartOptions, opened: OpenedSession): Promise<StartResult> {
     const { ctx, store } = this.host;
     const agent = ctx.get("agent");
     if (!agent) return { ok: false, gate: "engine", message: "the agent plugin is not loaded" };
@@ -798,6 +816,7 @@ export class Starter {
     const session =
       live ??
       store.createSession(projectId, { repoId: "", delivery: delivery.sequence, branch: "", itemIds: [item.id], mode, agent: engineId, threadId: thread.id, device: ctx.hub.deviceId, externalId });
+    opened.id = session.id;
     if (mode === "terminal") agent.hold(projectId, thread.id);
     if (prepared.continued && (session.blocked || session.state === "error")) store.patchSession(projectId, session.id, { blocked: null, state: "idle", activity: null });
     const base = { ok: true as const, continued: prepared.continued, threadId: thread.id, sessionId: session.id, branch: "", worktree: null, cwd: prepared.cwd, mode: opts.mode, engine: engineId };
