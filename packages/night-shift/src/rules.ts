@@ -82,7 +82,7 @@ export type Why =
   | { kind: "no-engine"; engine: string }
   | { kind: "wait-refused"; key: string; reason: WaitRefused; text: string }
   | { kind: "waits-on"; key: string; text: string }
-  | { kind: "stopped" | "ended" | "never-started" | "checks-failed" | "checks-unknown" | "checks-timeout" | "resumes-spent" | "stalled" | "overtime" | "conflict-unresolved" | "removed" | "edit-late" | "accept-yours" | "accept-no-model" | "accept-unmet" | "accept-risk" | "accepted-by-model" | "review-gate" };
+  | { kind: "trust-dialog" | "mcp-dialog" | "stopped" | "ended" | "never-started" | "checks-failed" | "checks-unknown" | "checks-timeout" | "resumes-spent" | "stalled" | "overtime" | "conflict-unresolved" | "removed" | "edit-late" | "accept-yours" | "accept-no-model" | "accept-unmet" | "accept-risk" | "accepted-by-model" | "review-gate" };
 
 export interface ShiftTicket {
   itemId: string;
@@ -174,12 +174,16 @@ export interface NightShift {
   found?: ShiftFinding[];
 }
 
+export type StartupDialog = "trust" | "mcp";
+
 export interface SessionFacts {
   state: "running" | "waiting" | "idle" | "error" | "ended" | "lost";
   engine: string;
   headless: boolean;
   blocked: boolean;
   asks: boolean;
+  /** What it asks is its own dialog, before it has read its prompt: the folder's trust, or the repository's MCP servers. */
+  dialog?: StartupDialog;
   summary: string | null;
   lastEventAt: number | null;
 }
@@ -270,11 +274,14 @@ function read(t: ShiftTicket, f: TicketFacts, now: number, switching: boolean): 
   if (s.state === "error" && f.outOfBalance && switching) return t.why?.kind === "no-engine" ? t : { ...t, state: "limited", limitedUntil: null, why: null, limit: { cause: "balance" } };
   if (s.state === "error") return { ...t, state: "failed", why: { kind: "error", text: s.summary ?? "" } };
   if (s.state === "ended" || s.state === "lost") return { ...t, state: "failed", why: { kind: "ended" } };
+  const dialog: Why | null = s.dialog ? { kind: `${s.dialog}-dialog` } : null;
+  if (s.state === "waiting" && dialog) return { ...t, state: "needs-you", why: dialog };
   if (s.state === "waiting") return { ...t, state: "needs-you", why: s.asks ? { kind: "asked", text: s.summary ?? "" } : { kind: "stopped" } };
   // A background session rests idle once its run ended; a terminal one only went quiet.
   if (s.headless && s.state === "idle" && now - since > START_GRACE_MS) return { ...t, state: "needs-you", why: { kind: "stopped" } };
-  if (s.state === "idle" && now - Math.max(s.lastEventAt ?? 0, since) > STALL_MS) return { ...t, state: "needs-you", why: { kind: "stalled" } };
-  return { ...t, state: "running", why: null, ...(s.summary ? { said: s.summary } : {}) };
+  if (s.state === "idle" && now - Math.max(s.lastEventAt ?? 0, since) > STALL_MS) return { ...t, state: "needs-you", why: dialog ?? { kind: "stalled" } };
+  // The terminal backend may not see a dialog as one: the session reads as running, and the ticket keeps its place while it says so.
+  return { ...t, state: "running", why: dialog, ...(s.summary ? { said: s.summary } : {}) };
 }
 
 /** A conflict its agent could not get past is the person's, however the agent stopped. */
@@ -430,6 +437,9 @@ export const awaitsPerson = (t: Pick<ShiftTicket, "state" | "approval">): boolea
 /** A delivery stopped at its review gate: it waits for the person to review and merge it. */
 export const atGate = (t: Pick<ShiftTicket, "state" | "why">): boolean => t.state === "delivered" && t.why?.kind === "review-gate";
 
+/** Its agent sits at a dialog of its own and has not read its prompt. */
+const atDialog = (t: Pick<ShiftTicket, "why">): boolean => t.why?.kind === "trust-dialog" || t.why?.kind === "mcp-dialog";
+
 const STEP_OF: Partial<Record<TicketState, StepKind>> = { limited: "limited", delivered: "delivered", done: "merged", "needs-you": "needs-you", failed: "failed", skipped: "skipped" };
 
 /** What changed between two looks at a run, once each: a state a ticket stays in says nothing new. */
@@ -444,6 +454,8 @@ export function stepsBetween(before: NightShift, after: NightShift, at: number):
     if (awaitsPerson(t) && !(prior && awaitsPerson(prior))) return [step("awaits-you")];
     if (atGate(t) && !(prior && atGate(prior))) return [step("gate")];
     if (t.state === "done" && prior?.state !== "done" && t.approval) return [{ ...step("accepted"), why: t.approval === "accepted" ? { kind: "accepted-by-model" } : null }];
+    // once a dialog, whichever of the screen and the session's own state told of it first
+    if (atDialog(t)) return prior?.why?.kind === t.why?.kind ? [] : [step("needs-you")];
     if (prior?.state === t.state) return [];
     if (t.state === "running") return prior?.state === "queued" ? [step("started")] : [];
     const kind = STEP_OF[t.state];

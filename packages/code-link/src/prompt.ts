@@ -104,6 +104,20 @@ export function trustOnScreen(screen: string): TrustPrompt | null {
   return { options, selected, trust, exit };
 }
 
+/** The heading over the servers a repository's `.mcp.json` brings: "New MCP server found in this project: demo", "2 new MCP servers found in this project". */
+const MCP_ASKS = /^(?:\d+ )?new mcp servers? found in\b/i;
+
+/**
+ * The dialog an agent holds before it reads its prompt: whether to trust the folder, or (Claude Code) whether to use
+ * the repository's MCP servers. Null for any other screen. Only to say which it is: no key is pressed on this.
+ */
+export function startupDialogOnScreen(screen: string): "trust" | "mcp" | null {
+  if (trustOnScreen(screen)) return "trust";
+  const lines = screen.split("\n").map((l) => l.replace(EDGE, ""));
+  const at = lines.findIndex((l) => MCP_ASKS.test(l));
+  return at >= 0 && lines.slice(at + 1).some((l) => /^[❯›▶➤→>●]\s*\S/.test(l)) ? "mcp" : null;
+}
+
 /** The footer under a question's menu: "Enter to select · ↑/↓ to navigate · Esc to cancel". */
 const SELECT_FOOTER = /\benter to select\b/i;
 /** A numbered option of that menu: the cursor's mark or not, its number, its words. */
