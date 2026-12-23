@@ -513,6 +513,52 @@ it("the tools start, read and stop a shift", async () => {
   }
 });
 
+it("keeps a Stop that comes while a ticket is being started, and starts none of the rest", async () => {
+  const t = await boot();
+  try {
+    const [a, b, c] = [t.make("A"), t.make("B"), t.make("C")];
+    const shift = t.s.start(t.project.id, { itemIds: [a.id, b.id, c.id], concurrency: 2 });
+    const start = t.code.start.bind(t.code);
+    t.code.start = async (...args) => {
+      const started = await start(...args);
+      if (t.code.starts.length === 1) t.s.stop(t.project.id, shift.id);
+      return started;
+    };
+    await t.s.tick();
+    expect(t.s.current(t.project.id)).toMatchObject({ halt: "stopped", tickets: [{ state: "running", threadId: `th-${a.id}` }, { state: "queued", startedAt: null }, { state: "queued" }] });
+    t.items.update(t.project.id, a.id, { status: "verifying" }, "human");
+    t.code.sessionsList[0]!.state = "ended";
+    await t.s.tick();
+    expect(t.code.starts.map((s) => s.itemId)).toEqual([a.id]);
+    expect(t.s.list(t.project.id, 1)[0]).toMatchObject({ status: "ended", halt: "stopped", tickets: [{ state: "delivered" }, { state: "skipped" }, { state: "skipped" }] });
+  } finally {
+    await t.ctx.fiber.dispose();
+  }
+});
+
+it("keeps a Stop that comes while a delivery is being merged, and merges none of the rest", async () => {
+  const t = await boot();
+  try {
+    const [a, b] = [t.make("A"), t.make("B")];
+    const shift = t.s.start(t.project.id, { itemIds: [a.id, b.id], concurrency: 2, autoMerge: true });
+    await t.s.tick();
+    for (const item of [a, b]) t.items.update(t.project.id, item.id, { status: "verifying" }, "human");
+    for (const session of t.code.sessionsList) session.state = "ended";
+    const merge = t.code.merge.bind(t.code);
+    t.code.merge = async (...args) => {
+      const merged = await merge(...args);
+      if (t.code.merges.length === 1) t.s.stop(t.project.id, shift.id);
+      return merged;
+    };
+    await t.s.tick();
+    await t.s.tick();
+    expect(t.code.merges).toEqual([a.id]);
+    expect(t.s.list(t.project.id, 1)[0]).toMatchObject({ status: "ended", halt: "stopped" });
+  } finally {
+    await t.ctx.fiber.dispose();
+  }
+});
+
 describe("planning a run", () => {
   it("asks the model, and shows it the project", async () => {
     const { f, llm } = await bootWithReport();
