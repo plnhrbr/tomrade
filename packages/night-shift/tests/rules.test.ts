@@ -142,6 +142,21 @@ describe("dependencies", () => {
 describe("what a session says", () => {
   const after = (f: Partial<TicketFacts>, mode: ShiftSettings["mode"] = "run", at = T0 + START_GRACE_MS + 1) => advance(shiftOf([started("A")], { mode }), world({ A: { status: "doing", ...f } }), at).shift.tickets[0]!;
 
+  it("a dialog its agent opened on is the person's, and says which", () => {
+    expect(after({ session: session("waiting", { asks: true, dialog: "trust" }) })).toMatchObject({ state: "needs-you", why: { kind: "trust-dialog" } });
+    expect(after({ session: session("waiting", { asks: true, dialog: "mcp" }) })).toMatchObject({ state: "needs-you", why: { kind: "mcp-dialog" } });
+  });
+  it("a dialog the terminal backend does not see keeps the ticket's place, and is told once", () => {
+    const facts = { A: { status: "doing" as const, session: session("running", { headless: false, dialog: "mcp" }) } };
+    const before = shiftOf([started("A")]);
+    const { shift } = advance(before, world(facts), T0 + 1000);
+    expect(shift).toMatchObject({ status: "running", tickets: [{ state: "running", why: { kind: "mcp-dialog" } }] });
+    expect(stepsBetween(before, shift, T0 + 1000)).toMatchObject([{ kind: "needs-you", why: { kind: "mcp-dialog" } }]);
+    expect(stepsBetween(shift, advance(shift, world(facts), T0 + 2000).shift, T0 + 2000)).toEqual([]);
+    const waiting = { A: { status: "doing" as const, session: session("waiting", { headless: false, asks: true, dialog: "mcp" }) } };
+    expect(stepsBetween(shift, advance(shift, world(waiting), T0 + 2000).shift, T0 + 2000)).toEqual([]);
+    expect(after({ session: session("idle", { headless: false, dialog: "mcp" }) }, "terminal", T0 + STALL_MS + 1000)).toMatchObject({ state: "needs-you", why: { kind: "mcp-dialog" } });
+  });
   it("a question is the person's", () => expect(after({ session: session("waiting", { asks: true, summary: "Which?" }) })).toMatchObject({ state: "needs-you", why: { kind: "asked", text: "Which?" } }));
   it("a credentials stop is the person's", () => expect(after({ session: session("error", { blocked: true, summary: "no access" }) }).state).toBe("needs-you"));
   it("a session that ended undelivered failed", () => expect(after({ session: session("ended") })).toMatchObject({ state: "failed", why: { kind: "ended" } }));

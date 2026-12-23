@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { Context } from "cordis";
 import { inputsOf, promptOnScreen, SessionPanel, type CodeLinkStore, type SessionView } from "@tomradex/code-link";
-import { arrowsTo, choiceOnScreen, tailLines, trustOnScreen } from "@tomradex/code-link/prompt";
+import { arrowsTo, choiceOnScreen, startupDialogOnScreen, tailLines, trustOnScreen } from "@tomradex/code-link/prompt";
 import { Herdr } from "@tomradex/herdr";
 import { FakeHerdr, herdrUnsupported } from "@tomradex/testkit";
 
@@ -136,6 +136,24 @@ describe("a folder's trust on a pane's screen", () => {
     const codebuddy = trustOnScreen(screenFile("codebuddy-blocked-trust.txt"))!;
     expect(arrowsTo(codebuddy, codebuddy.exit)).toEqual(["down", "down", "down"]);
     expect(arrowsTo({ ...codebuddy, selected: 3 }, codebuddy.trust)).toEqual(["up", "up", "up"]);
+  });
+});
+
+/** The dialogs Claude Code 2.1.357 opens on in a fresh folder (2026-12-23), before it reads its prompt. */
+const RULE = "─".repeat(100);
+const MCP_NOTE = ["", "  MCP servers may execute code or access system resources. All tool calls require approval. Learn", "  more in the MCP documentation.", ""];
+const CLAUDE_TRUST_SHORT = ["", RULE, " Trust this folder?", "", " /Users/me/Cache/general-work/rad-35", "", " Files here can run code without asking. Learn more", "", " ❯ No, exit", "   Yes, I trust this folder", "", " enter to confirm · esc to cancel"].join("\n");
+const CLAUDE_MCP = ["", RULE, "  New MCP server found in this project: demo", ...MCP_NOTE, "    Use this MCP server", "    Use this and all future MCP servers in this project", "  ❯ Continue without using this MCP server", "", "  enter to confirm · esc to reject"].join("\n");
+const CLAUDE_MCPS = ["", RULE, "  2 new MCP servers found in this project", "  Select any you wish to enable.", ...MCP_NOTE, "  ❯ [✔] demo", "    [✔] other", "       Enable selected", "", "  space to select · esc to reject all"].join("\n");
+
+describe("the dialog an agent holds before it reads its prompt", () => {
+  it("tells a folder's trust from the repository's MCP servers", () => {
+    for (const screen of [CLAUDE_TRUST_SHORT, CLAUDE_TRUST_LIVE, CURSOR_TRUST, screenFile("codex-blocked-trust.txt")]) expect(startupDialogOnScreen(screen)).toBe("trust");
+    for (const screen of [CLAUDE_MCP, CLAUDE_MCPS, CLAUDE_MCP.replace("in this project: demo", "in .mcp.json: demo")]) expect(startupDialogOnScreen(screen)).toBe("mcp");
+  });
+
+  it("takes no other screen for one", () => {
+    for (const screen of ["", CLAUDE_ASKS, CODEX_ASKS, screenFile("claude-blocked-bash.txt"), screenFile("claude-idle.txt"), "New MCP server found in this project: demo"]) expect(startupDialogOnScreen(screen)).toBeNull();
   });
 });
 

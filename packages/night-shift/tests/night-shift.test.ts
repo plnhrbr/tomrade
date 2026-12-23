@@ -43,6 +43,11 @@ class FakeCodeLink extends Service {
     this.sessionsList.push({ id: `s-${itemId}`, itemIds: [itemId], state: "running", mode: opts.mode === "terminal" ? "terminal" : "headless", startedAt: Date.now() + 1, threadId: `th-${itemId}`, blocked: null, ask: null, summary: null });
     return { ok: true, threadId: `th-${itemId}`, branch: `b/${itemId}` };
   }
+  /** What each session's pane shows. */
+  screens = new Map<string, string>();
+  async sessionTail(_projectId: string, id: string) {
+    return this.screens.get(id) ?? null;
+  }
   stopped: string[] = [];
   async stopSession(_projectId: string, id: string) {
     this.stopped.push(id);
@@ -88,6 +93,44 @@ async function boot() {
   };
   return { ...f, code, s: f.ctx.nightShift, make };
 }
+
+it("says which dialog an agent opened on, in the run and in the notice, and not for a permission its hooks told of", async () => {
+  const t = await boot();
+  try {
+    const a = t.make("A");
+    const b = t.make("B");
+    const notices: string[] = [];
+    t.ctx.on("nightShift/step", (_shift, told) => void notices.push(...told.map((n) => n.body)));
+    t.s.start(t.project.id, { itemIds: [a.id, b.id], mode: "terminal" });
+    await t.s.tick();
+    const ask = { kind: "permission", tool: null, action: null, detail: null };
+    Object.assign(t.code.sessionsList[0]!, { state: "waiting", ask });
+    t.code.screens.set(`s-${a.id}`, "Trust this folder?\n\n❯ No, exit\n  Yes, I trust this folder");
+    await t.s.tick();
+    const now = () => t.s.current(t.project.id)!;
+    expect(now().tickets[0]).toMatchObject({ state: "needs-you", why: { kind: "trust-dialog" }, note: expect.stringContaining("trust the folder") });
+    expect(now().steps!.at(-1)).toMatchObject({ kind: "needs-you", why: { kind: "trust-dialog" } });
+    expect(notices.at(-1)).toContain("trust the folder");
+    // the folder trusted, the next dialog comes up under the same wait
+    t.code.screens.set(`s-${a.id}`, "New MCP server found in this project: demo\n\n  Use this MCP server\n❯ Continue without using this MCP server");
+    await t.s.tick();
+    expect(now().tickets[0]).toMatchObject({ why: { kind: "mcp-dialog" }, note: expect.stringContaining(".mcp.json") });
+    Object.assign(t.code.sessionsList[0]!, { ask: { ...ask, tool: "Bash" } });
+    await t.s.tick();
+    expect(now().tickets[0]!.why).toEqual({ kind: "asked", text: "" });
+    // herdr reads the MCP dialog as idle, so no event turns the session to the person
+    t.code.screens.set(`s-${b.id}`, t.code.screens.get(`s-${a.id}`)!);
+    await t.s.tick();
+    expect(now().tickets[1]).toMatchObject({ state: "running", why: { kind: "mcp-dialog" } });
+    expect(notices.at(-1)).toContain(".mcp.json");
+    // its first hook names the conversation: the screen is not looked at again
+    Object.assign(t.code.sessionsList[1]!, { externalId: "c1" });
+    await t.s.tick();
+    expect(now().tickets[1]).toMatchObject({ state: "running", why: null });
+  } finally {
+    await t.ctx.fiber.dispose();
+  }
+});
 
 it("runs in the place the person chose, in order, and remembers it through a save", async () => {
   const t = await boot();

@@ -6,7 +6,8 @@ import { looksOutOfBalance } from "@tomradex/agent";
 import type {} from "@tomradex/alerts";
 import type {} from "@tomradex/code-link";
 import type {} from "@tomradex/contributions";
-import type { StartOptions } from "@tomradex/code-link";
+import type { SessionView, StartOptions } from "@tomradex/code-link";
+import { PROMPT_LINES, startupDialogOnScreen } from "@tomradex/code-link/prompt";
 import type {} from "@tomradex/change-review";
 import type {} from "@tomradex/db";
 import type {} from "@tomradex/files";
@@ -21,7 +22,7 @@ import { applyEdit, cannotRemove, cannotRetry, type ShiftEdit } from "./edit.js"
 import { DEFAULT_MAX_INSERTS, Triage, insertGate, insertedTicket, reportLine, triageSystem, triageUser, type NotInserted } from "./found.js";
 import { match, type MatchDevice } from "@tomradex/dispatch";
 import { PlanReply, placed, planCandidates, planSystem, planUser, readPlan, type Placer, type PlannerDevice, type ShiftPlan } from "./plan.js";
-import { MAX_STEPS, MERGE_WAITS, MERGE_WAIT_MS, advance, atGate, awaitsPerson, failTicket, isStuck, outOfEngines, settingsFor, retryLine, stepsBetween, takeOverLine, triedEngines, type Action, type NightShift, type NodeConfig, type ShiftMode, type SessionFacts, type ShiftFinding, type ShiftStep, type ShiftTicket, type TicketFacts, type TicketSettings, type TicketState, type Why } from "./rules.js";
+import { MAX_STEPS, MERGE_WAITS, MERGE_WAIT_MS, advance, atGate, awaitsPerson, failTicket, isStuck, outOfEngines, settingsFor, retryLine, stepsBetween, takeOverLine, triedEngines, type Action, type NightShift, type NodeConfig, type ShiftMode, type SessionFacts, type ShiftFinding, type ShiftStep, type ShiftTicket, type StartupDialog, type TicketFacts, type TicketSettings, type TicketState, type Why } from "./rules.js";
 import { WorkRules, keptFrom, ruleConfig, ruleFor, type WorkRule } from "./work-rules.js";
 import { REFUSED_TO_AGENT, cannotWait, parked, waitLine, waitedLine, type WaitOn, type WaitRefused } from "./wait.js";
 import { NIGHT_SHIFT_WORDS } from "./words.js";
@@ -241,6 +242,10 @@ const awaiting = (item: Item): DeliverySubmission | null => {
 };
 const STATES: TicketState[] = ["queued", "running", "limited", "needs-you", "delivered", "done", "failed", "skipped"];
 
+/** No hook tells of a startup dialog: the session asks a permission that names no tool, or runs in a terminal and its agent has yet to say which conversation it is. */
+const mayBeOpening = (s: SessionView): boolean =>
+  s.state === "waiting" ? s.ask?.kind === "permission" && !s.ask.tool : (s.state === "running" || s.state === "idle") && s.mode === "terminal" && !s.externalId;
+
 /** A ticket's own settings: the person's hand over a rule, field by field. */
 function configOf(item: Pick<Item, "id"> & Item, rules: readonly WorkRule[], manual: NodeConfig | undefined): Pick<ShiftTicket, "config" | "configFrom"> {
   const rule = ruleFor(rules, item);
@@ -391,6 +396,8 @@ export class NightShifts extends Service {
       case "gate": return w("gate", { text: why.text });
       case "merge-refused": return w("mergeRefused", { text: why.text });
       case "merge-conflict": return w("mergeConflict", { text: why.text });
+      case "trust-dialog": return w("trustDialog");
+      case "mcp-dialog": return w("mcpDialog");
       case "stopped": return w("stopped");
       case "removed": return w("removed");
       case "edit-late": return w("editLate");
@@ -912,7 +919,7 @@ export class NightShifts extends Service {
     }, delay);
   }
 
-  private factsOf(shift: NightShift, now: number): (itemId: string) => TicketFacts {
+  private factsOf(shift: NightShift, now: number, dialogs: ReadonlyMap<string, StartupDialog>): (itemId: string) => TicketFacts {
     const { projectId } = shift;
     const cache = new Map<string, TicketFacts>();
     const read = (ticket: ShiftTicket): TicketFacts => {
@@ -926,7 +933,7 @@ export class NightShifts extends Service {
       const parked = ticket.threadId ? this.home.agent.parked(projectId, ticket.threadId) : null;
       const interrupted = !!ticket.threadId && !!this.home.agent.store.interruptedRun(projectId, ticket.threadId);
       // A limit past its time has lifted, whether or not its timer has said so yet.
-      const session = this.sessionFacts(shift, ticket);
+      const session = this.sessionFacts(shift, ticket, dialogs);
       const handover = item?.status === "verifying" && !this.home.codeLink.deliveredInGit(projectId, ticket.itemId) ? { submission: awaiting(item)?.id ?? null } : null;
       return { status: item?.status ?? null, blockers, session, parkedUntil: parked && parked.until > now ? parked.until : null, interrupted, outOfBalance: session?.state === "error" && looksOutOfBalance(session.summary), ...(handover ? { handover } : {}) };
     };
@@ -939,11 +946,29 @@ export class NightShifts extends Service {
     };
   }
 
-  private sessionFacts(shift: NightShift, ticket: ShiftTicket): SessionFacts | null {
+  private sessionOf(shift: NightShift, ticket: ShiftTicket): SessionView | null {
     if (ticket.startedAt === null) return null;
     const mine = this.home.codeLink.store.sessions(shift.projectId, { itemId: ticket.itemId }).filter((s) => s.startedAt >= shift.startedAt || s.threadId === ticket.threadId);
-    const latest = mine.sort((a, b) => b.startedAt - a.startedAt)[0];
-    return latest ? { state: latest.state, engine: latest.agent, headless: latest.mode === "headless", blocked: !!latest.blocked, asks: !!latest.ask, summary: latest.summary, lastEventAt: latest.lastEventAt } : null;
+    return mine.sort((a, b) => b.startedAt - a.startedAt)[0] ?? null;
+  }
+
+  private sessionFacts(shift: NightShift, ticket: ShiftTicket, dialogs?: ReadonlyMap<string, StartupDialog>): SessionFacts | null {
+    const latest = this.sessionOf(shift, ticket);
+    const dialog = latest && mayBeOpening(latest) ? dialogs?.get(latest.id) : undefined;
+    return latest ? { state: latest.state, engine: latest.agent, headless: latest.mode === "headless", blocked: !!latest.blocked, asks: !!latest.ask, ...(dialog ? { dialog } : {}), summary: latest.summary, lastEventAt: latest.lastEventAt } : null;
+  }
+
+  /** The startup dialogs on the run's panes, by session. */
+  private async startupDialogs(projectId: string): Promise<Map<string, StartupDialog>> {
+    const found = new Map<string, StartupDialog>();
+    const shift = this.running(projectId);
+    await Promise.all((shift?.tickets ?? []).map(async (ticket) => {
+      const session = this.sessionOf(shift!, ticket);
+      if (!session || !mayBeOpening(session)) return;
+      const dialog = startupDialogOnScreen((await this.home.codeLink.sessionTail(projectId, session.id, PROMPT_LINES).catch(() => null)) ?? "");
+      if (dialog) found.set(session.id, dialog);
+    }));
+    return found;
   }
 
   /** Every project's shift, one pass each; a change while one runs asks for another. */
@@ -971,6 +996,8 @@ export class NightShifts extends Service {
   }
 
   private async pass(projectId: string, now: number): Promise<void> {
+    // before the run is read: it may change while the screens are
+    const dialogs = await this.startupDialogs(projectId);
     const running = this.running(projectId);
     if (!running) {
       this.going.delete(projectId);
@@ -979,7 +1006,7 @@ export class NightShifts extends Service {
     }
     const shift = this.arrive(running, now);
     const spent = this.home.agent.spentOn(projectId, shift.tickets.map((t) => t.itemId), shift.startedAt);
-    const { shift: next, actions } = advance({ ...shift, spentUsd: spent.usd }, this.factsOf(shift, now), now);
+    const { shift: next, actions } = advance({ ...shift, spentUsd: spent.usd }, this.factsOf(shift, now, dialogs), now);
     if (JSON.stringify(next) !== JSON.stringify(shift)) this.save(next);
     let current = next;
     for (const action of actions) current = await this.act(current, action, now);
