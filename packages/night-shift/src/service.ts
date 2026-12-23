@@ -982,7 +982,17 @@ export class NightShifts extends Service {
     const { shift: next, actions } = advance({ ...shift, spentUsd: spent.usd }, this.factsOf(shift, now), now);
     if (JSON.stringify(next) !== JSON.stringify(shift)) this.save(next);
     let current = next;
-    for (const action of actions) current = await this.act(current, action, now);
+    for (const action of actions) {
+      if (current.halt === "stopped") {
+        // Not carried out, so its ticket is as it was; the next pass, stopped, says what becomes of it.
+        const before = shift.tickets.find((t) => t.itemId === action.itemId)!;
+        current = { ...current, tickets: current.tickets.map((t) => (t.itemId === before.itemId ? before : t)) };
+        continue;
+      }
+      current = await this.act(current, action, now);
+      // Stop writes to the saved run, and may have come while the action waited: saving this copy must not undo it.
+      if (this.running(projectId)?.halt === "stopped") current = { ...current, halt: "stopped" };
+    }
     const steps = stepsBetween(shift, current, now);
     if (steps.length) current = { ...current, steps: [...(current.steps ?? []), ...steps].slice(-MAX_STEPS) };
     if (current !== next) this.save(current);
