@@ -102,6 +102,25 @@ export default definePlugin({
     expect(invalid.problems).toEqual([expect.stringMatching(/IM adapter "fake_im" declares invalid capabilities: stream/)]);
   }, 60_000);
 
+  it("runs a native layout only when the manifest grants permissions.renderer", async () => {
+    const dir = path.join(tmp, "native");
+    scaffold(dir, { id: "someone/native" });
+    fs.rmSync(path.join(dir, "src/test.ts"));
+    fs.writeFileSync(path.join(dir, "layout.js"), "export default { mount: () => ({ unmount() {} }) };");
+    fs.writeFileSync(
+      path.join(dir, "src/index.ts"),
+      `import { definePlugin } from "@tomradex/plugin-sdk";
+       export default definePlugin({ inject: ["contributions"], async apply(ctx) { await ctx.contributions.layout({ id: "native.page", title: "Page", module: "layout.js", render: "native" }); } });`
+    );
+    const grant = (renderer: boolean) => fs.writeFileSync(path.join(dir, MANIFEST_FILE), JSON.stringify({ ...manifestOf(dir), permissions: { renderer } }));
+    grant(true);
+    const granted = await test(dir);
+    expect(granted.checks.filter((c) => !c.ok)).toEqual([]);
+    expect(granted.checks).toContainEqual({ name: "layout native.page registers", ok: true, detail: "native: layout.js" });
+    grant(false);
+    expect((await test(dir, { build: false })).checks).toEqual([{ name: "loads", ok: false, detail: expect.stringMatching(/does not grant permissions\.renderer/) }]);
+  }, 60_000);
+
   it("blocks a plugin whose ids leave its namespace", async () => {
     const dir = path.join(tmp, "stray");
     scaffold(dir, { id: "someone/stray" });
