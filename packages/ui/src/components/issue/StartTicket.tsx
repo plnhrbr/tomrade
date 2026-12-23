@@ -311,8 +311,11 @@ function StartTicketDialog({
   const [chosenPicks, setChosenPicks] = useState<Record<string, string> | null>(null);
   const threadPicks = useMemo(() => {
     const out: Record<string, string> = {};
-    if (thread && thread.engine === engineId) for (const [key, value] of Object.entries(thread.options ?? {})) if (typeof value === "string") out[key] = value;
-    else if (rememberedStart && findEngine(candidates, rememberedStart.engine)?.id === engineId) for (const [key, value] of Object.entries(rememberedStart.options ?? {})) if (typeof value === "string") out[key] = value;
+    if (thread && thread.engine === engineId) {
+      for (const [key, value] of Object.entries(thread.options ?? {})) if (typeof value === "string") out[key] = value;
+    } else if (rememberedStart && findEngine(candidates, rememberedStart.engine)?.id === engineId) {
+      for (const [key, value] of Object.entries(rememberedStart.options ?? {})) if (typeof value === "string") out[key] = value;
+    }
     return out;
   }, [thread, engineId, rememberedStart, candidates]);
   const pickValues = chosenPicks ?? threadPicks;
